@@ -448,3 +448,214 @@ class ERPModulator:
             )
 
         return ModulatorDecision(name=self.name, regime="normal", detail=detail)
+
+
+# ============================================================
+# 4. BondPricingModulator (方向 D: 债券市场实时定价前瞻刹车)
+# ============================================================
+
+
+@dataclass
+class BondPricingModulatorConfig:
+    """债券市场前瞻定价调节器配置（用实时债市定价替代滞后的美联储决议落地）。
+
+    包含 4 条正交子通道，支持单因子消融或多因子共振验证：
+    1. DGS2     : 2 年期美债收益率（华尔街公认“美联储政策利率影子”，提前 1~3 个月反应 CPI/PCE/非农预期差）
+    2. DFII10   : 10 年期 TIPS 实际利率（真实无风险贴现率，直接决定长久期科技股/LEAPS 估值压力）
+    3. T10YIE   : 10 年期盈亏平衡通胀预期（债市实时交易的再通胀升温警报）
+    4. BAA10Y / BAMLH0A0HYM2 : 企业债信用利差 / 高收益债 OAS（剥离利率久期后的纯粹企业融资收紧信号）
+    """
+
+    enabled: bool = False
+    lookback_days: int = 60
+    sma_days: int = 50
+
+    # 通道 1: 2Y 美债前瞻加息影子 (DGS2)
+    use_dgs2: bool = False
+    dgs2_hike_bps: float = 0.50
+    dgs2_min_level: float = 2.5
+
+    # 通道 2: 10Y 实际利率冲击 (DFII10)
+    use_real_rate: bool = False
+    real_rate_hike_bps: float = 0.35
+    real_rate_min_level: float = 1.0
+
+    # 通道 3: 10Y 盈亏平衡通胀预期升温 (T10YIE)
+    use_breakeven: bool = False
+    breakeven_hike_bps: float = 0.25
+    breakeven_min_level: float = 2.3
+
+    # 通道 4: 企业债信用利差走阔 (全周期 BAA10Y + 近端高收益债 BAMLH0A0HYM2 OAS 联合监测)
+    use_credit_spread: bool = False
+    credit_widen_bps: float = 0.25
+    credit_min_level: float = 2.5
+
+    # 共振触发门槛与杠杆上限
+    min_signals_for_mild: int = 1
+    min_signals_for_severe: int = 2
+    mild_cap: float = 2.0
+    severe_cap: float = 1.5
+
+    # 可选条件化趋势确认（如设为 6 表示动量满分 7 时暂缓封顶，趋势初现裂痕 <=6 立刻介入）
+    max_momentum_score: int | None = None
+
+
+class BondPricingModulator:
+    """方向 D: 基于 2Y 美债 / 10Y 实际利率 / 10Y 通胀预期 / 信用利差 OAS 的前瞻流动性刹车。"""
+
+    def __init__(self, config: BondPricingModulatorConfig | None = None) -> None:
+        self._cfg = config or BondPricingModulatorConfig()
+
+    @property
+    def name(self) -> str:
+        return "forward_bond"
+
+    @property
+    def enabled(self) -> bool:
+        return self._cfg.enabled
+
+    @staticmethod
+    def _eval_channel(
+        series: list[tuple[date, float]],
+        lookback_days: int,
+        sma_days: int,
+        min_level: float,
+        hike_bps: float,
+    ) -> tuple[bool, float | None, float | None, float | None]:
+        needed = max(lookback_days + 1, sma_days)
+        if len(series) < needed:
+            return False, None, None, None
+        now_val = series[-1][1]
+        past_val = series[-1 - lookback_days][1]
+        chg = now_val - past_val
+        sma_val = sum(v for _, v in series[-sma_days:]) / float(sma_days)
+        triggered = (now_val >= min_level) and (now_val > sma_val) and (chg >= hike_bps)
+        return triggered, round(now_val, 3), round(chg, 3), round(sma_val, 3)
+
+    def inspect(
+        self,
+        market: MarketSnapshot,
+        data_provider: Any,
+        symbol: str,
+    ) -> ModulatorDecision:
+        """仅用于实盘可观测性：在目标仓位为 0 或动量满分豁免时仍读取当前债市指标状态。"""
+        if not self._cfg.enabled:
+            return ModulatorDecision(name=self.name, regime="disabled")
+        return self._evaluate_channels(market, data_provider)
+
+    def evaluate(
+        self,
+        market: MarketSnapshot,
+        data_provider: Any,
+        current_target: float,
+        symbol: str,
+    ) -> ModulatorDecision:
+        if not self._cfg.enabled or current_target <= 0:
+            return ModulatorDecision(name=self.name, regime="disabled")
+        return self._evaluate_channels(market, data_provider)
+
+    def _evaluate_channels(
+        self,
+        market: MarketSnapshot,
+        data_provider: Any,
+    ) -> ModulatorDecision:
+        cfg = self._cfg
+        cal_days = max(cfg.lookback_days, cfg.sma_days) * 2 + 40
+        fired: list[str] = []
+        detail: dict[str, Any] = {}
+        any_data = False
+
+        if cfg.use_dgs2:
+            s_dgs2 = _fetch_macro_closes(data_provider, "DGS2", market.date, cal_days)
+            ok, lvl, chg, sma = self._eval_channel(
+                s_dgs2, cfg.lookback_days, cfg.sma_days, cfg.dgs2_min_level, cfg.dgs2_hike_bps
+            )
+            if lvl is not None:
+                any_data = True
+                detail["dgs2"] = lvl
+                detail["dgs2_sma"] = sma
+                detail["dgs2_chg"] = chg
+            if ok:
+                fired.append("dgs2")
+
+        if cfg.use_real_rate:
+            s_real = _fetch_macro_closes(data_provider, "DFII10", market.date, cal_days)
+            ok, lvl, chg, sma = self._eval_channel(
+                s_real, cfg.lookback_days, cfg.sma_days, cfg.real_rate_min_level, cfg.real_rate_hike_bps
+            )
+            if lvl is not None:
+                any_data = True
+                detail["dfii10"] = lvl
+                detail["dfii10_sma"] = sma
+                detail["dfii10_chg"] = chg
+                detail["dfii10_rule"] = (
+                    f">={cfg.real_rate_min_level:.2f}% & >SMA{cfg.sma_days} & "
+                    f"{cfg.lookback_days}dΔ>={cfg.real_rate_hike_bps:+.2f}%"
+                )
+            if ok:
+                fired.append("dfii10")
+
+        if cfg.use_breakeven:
+            s_bei = _fetch_macro_closes(data_provider, "T10YIE", market.date, cal_days)
+            ok, lvl, chg, sma = self._eval_channel(
+                s_bei, cfg.lookback_days, cfg.sma_days, cfg.breakeven_min_level, cfg.breakeven_hike_bps
+            )
+            if lvl is not None:
+                any_data = True
+                detail["t10yie"] = lvl
+                detail["t10yie_sma"] = sma
+                detail["t10yie_chg"] = chg
+            if ok:
+                fired.append("t10yie")
+
+        if cfg.use_credit_spread:
+            # 主序列使用 10 年+全周期覆盖的 BAA10Y，同时若近端高收益债 OAS (BAMLH0A0HYM2) 满足窗口则一并监测急剧走阔
+            s_baa = _fetch_macro_closes(data_provider, "BAA10Y", market.date, cal_days)
+            ok_baa, lvl_baa, chg_baa, sma_baa = self._eval_channel(
+                s_baa, cfg.lookback_days, cfg.sma_days, cfg.credit_min_level, cfg.credit_widen_bps
+            )
+            if lvl_baa is not None:
+                any_data = True
+                detail["baa10y"] = lvl_baa
+                detail["baa10y_sma"] = sma_baa
+                detail["baa10y_chg"] = chg_baa
+
+            s_hy = _fetch_macro_closes(data_provider, "BAMLH0A0HYM2", market.date, cal_days)
+            ok_hy, lvl_hy, chg_hy, sma_hy = self._eval_channel(
+                s_hy,
+                cfg.lookback_days,
+                cfg.sma_days,
+                cfg.credit_min_level + 1.0,      # HY OAS 中枢比 BAA10Y 高约 100~120bps
+                cfg.credit_widen_bps * 1.5,
+            )
+            if lvl_hy is not None:
+                any_data = True
+                detail["hy_oas"] = lvl_hy
+                detail["hy_oas_sma"] = sma_hy
+                detail["hy_oas_chg"] = chg_hy
+
+            if ok_baa or ok_hy:
+                fired.append("credit_oas")
+
+        if not any_data:
+            return ModulatorDecision(name=self.name, regime="no_data")
+
+        detail["fired_channels"] = fired
+        n_fired = len(fired)
+
+        if n_fired >= cfg.min_signals_for_severe:
+            return ModulatorDecision(
+                name=self.name,
+                cap=cfg.severe_cap,
+                regime=f"severe_bond_pricing({'+'.join(fired)})",
+                detail=detail,
+            )
+        if n_fired >= cfg.min_signals_for_mild:
+            return ModulatorDecision(
+                name=self.name,
+                cap=cfg.mild_cap,
+                regime=f"mild_bond_pricing({'+'.join(fired)})",
+                detail=detail,
+            )
+
+        return ModulatorDecision(name=self.name, regime="normal", detail=detail)

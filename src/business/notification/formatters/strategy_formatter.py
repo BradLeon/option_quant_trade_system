@@ -89,6 +89,13 @@ class StrategyFormatter:
             f"成交 **{len(result.orders)}**"
         ))
 
+        # ── 策略决策上下文（全条件 & 订单/未下单缘由） ──
+        strategy_ctx = getattr(result, "strategy_context", None) or {}
+        if strategy_ctx:
+            ctx_element = self._format_strategy_context(strategy_ctx)
+            if ctx_element is not None:
+                elements.append(ctx_element)
+
         # ── 订单详情 ──
         if result.orders:
             elements.append(FeishuCardBuilder.create_divider())
@@ -173,6 +180,105 @@ class StrategyFormatter:
         }
 
     # ── Private helpers ──
+
+    def _format_strategy_context(self, ctx: dict[str, Any]) -> dict[str, Any] | None:
+        """格式化策略决策上下文（L0动量 / SmartRisk / Tier4债市前瞻 / P0-P1执行护栏 / 决策缘由）。"""
+        lines: list[str] = ["**🧠 策略决策上下文**"]
+
+        summary = ctx.get("decision_summary")
+        if summary:
+            lines.append(f"• **缘由**: {summary}")
+
+        # L0 动量 + 仓位映射
+        score = ctx.get("momentum_score")
+        target_pct = ctx.get("target_pct")
+        if score is not None or target_pct is not None:
+            parts: list[str] = []
+            if score is not None:
+                parts.append(f"动量 **{score}/7**")
+            if ctx.get("raw_target") is not None:
+                parts.append(f"原始目标 {float(ctx['raw_target']):.2f}x")
+            if ctx.get("before_macro_target") is not None and target_pct is not None:
+                before_m = float(ctx["before_macro_target"])
+                after_m = float(target_pct)
+                if abs(before_m - after_m) > 1e-6:
+                    parts.append(f"Tier4压仓 {before_m:.2f}x→**{after_m:.2f}x**")
+                else:
+                    parts.append(f"目标 **{after_m:.2f}x**")
+            elif target_pct is not None:
+                parts.append(f"目标 **{float(target_pct):.2f}x**")
+            if ctx.get("current_pct") is not None:
+                parts.append(f"当前 {float(ctx['current_pct']):.2f}x")
+            lines.append(f"• **L0 动量/仓位**: {' | '.join(parts)}")
+            if ctx.get("score_detail"):
+                lines.append(f"  `{ctx['score_detail']}`")
+
+        # Tier 1~3 SmartRisk
+        if any(k in ctx for k in ("vixterm_ratio", "panic_regime", "bear_regime")):
+            sr_parts: list[str] = []
+            if ctx.get("vixterm_ratio") is not None:
+                v3m = ctx.get("vix3m")
+                v3m_str = f" (VIX3M={float(v3m):.1f})" if v3m is not None else ""
+                sr_parts.append(f"VIX/VIX3M={float(ctx['vixterm_ratio']):.3f}{v3m_str}")
+            if ctx.get("panic_regime"):
+                sr_parts.append(f"恐慌={ctx['panic_regime']}")
+            if ctx.get("bear_regime"):
+                sr_parts.append(f"熊市均线={ctx['bear_regime']}")
+            if sr_parts:
+                lines.append(f"• **SmartRisk**: {' | '.join(sr_parts)}")
+
+        # Tier 4 宏观 / 债市前瞻调节器
+        macro_regimes = ctx.get("macro_regimes") or {}
+        macro_details = ctx.get("macro_details") or {}
+        if macro_regimes:
+            for mod_name, regime in macro_regimes.items():
+                md = macro_details.get(mod_name) or {}
+                if mod_name == "forward_bond":
+                    bond_parts: list[str] = []
+                    if md.get("dfii10") is not None:
+                        sma_str = f", SMA50={md['dfii10_sma']:.2f}%" if md.get("dfii10_sma") is not None else ""
+                        chg_str = f", 60dΔ={md['dfii10_chg']:+.2f}%" if md.get("dfii10_chg") is not None else ""
+                        bond_parts.append(f"DFII10={md['dfii10']:.2f}%{sma_str}{chg_str}")
+                    if md.get("dgs2") is not None:
+                        bond_parts.append(f"DGS2={md['dgs2']:.2f}% (Δ={md.get('dgs2_chg', 0):+.2f}%)")
+                    if md.get("t10yie") is not None:
+                        bond_parts.append(f"T10YIE={md['t10yie']:.2f}% (Δ={md.get('t10yie_chg', 0):+.2f}%)")
+                    if md.get("baa10y") is not None:
+                        bond_parts.append(f"BAA10Y={md['baa10y']:.2f}% (Δ={md.get('baa10y_chg', 0):+.2f}%)")
+                    info_str = f" ({'; '.join(bond_parts)})" if bond_parts else ""
+                    lines.append(f"• **Tier 4 债市前瞻**: `{regime}`{info_str}")
+                else:
+                    lines.append(f"• **Tier 4 {mod_name}**: `{regime}`")
+
+        # P0/P1 执行护栏
+        eg = ctx.get("execution_guard") or {}
+        if eg:
+            mode = eg.get("mode", "")
+            mode_label = {
+                "fast_derisk": "P0 快速减仓(免冷却)",
+                "slow_add": "P1 慢速加仓",
+                "flat": "空仓观望",
+                "full_exit": "全平清仓",
+            }.get(mode, mode)
+            eg_parts = [mode_label]
+            if eg.get("delta_pct") is not None and mode in ("fast_derisk", "slow_add"):
+                eg_parts.append(
+                    f"偏离={float(eg['delta_pct']):+.2f}x (阈值±{float(eg.get('effective_threshold', 0)):.2f}x)"
+                )
+            if eg.get("effective_cooldown_days") is not None and mode in ("fast_derisk", "slow_add"):
+                cd = eg["effective_cooldown_days"]
+                bd = eg.get("busdays_since_rebalance")
+                if eg.get("cooldown_bypassed"):
+                    eg_parts.append("冷却已绕过")
+                elif bd is not None:
+                    eg_parts.append(f"冷却 {bd}/{cd} 交易日")
+                else:
+                    eg_parts.append(f"冷却要求 {cd} 交易日")
+            lines.append(f"• **执行护栏**: {' | '.join(eg_parts)}")
+
+        if len(lines) <= 1:
+            return None
+        return FeishuCardBuilder.create_text_element("\n".join(lines))
 
     def _format_capital_summary(self, ps: Any) -> list[dict[str, Any]]:
         """资金概览 + 风控指标 (仿 dashboard _format_capital_section)"""

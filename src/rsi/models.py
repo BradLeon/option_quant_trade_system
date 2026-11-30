@@ -23,12 +23,13 @@ ALLOWED_LOW_PERCENTILES: frozenset[float] = frozenset({0.05, 0.10, 0.15, 0.20, 0
 ALLOWED_PCT_WINDOWS: frozenset[str] = frozenset({"3y", "5y"})
 ALLOWED_CAPS: frozenset[float] = frozenset({0.5, 1.0, 1.5, 2.0, 2.5})
 ALLOWED_MULTIPLIERS: frozenset[float] = frozenset({0.5, 0.75, 1.0, 1.1, 1.15, 1.25})
-ALLOWED_RATE_BPS: frozenset[float] = frozenset({0.25, 0.40, 0.50, 0.60, 0.75, 0.80, 1.00, 1.20})
-ALLOWED_RATE_LEVELS: frozenset[float] = frozenset({2.0, 2.5, 3.0, 3.5, 4.0, 4.5})
+ALLOWED_RATE_BPS: frozenset[float] = frozenset({0.15, 0.20, 0.25, 0.35, 0.40, 0.50, 0.60, 0.75, 0.80, 1.00, 1.20})
+ALLOWED_RATE_LEVELS: frozenset[float] = frozenset({0.5, 1.0, 1.5, 2.0, 2.3, 2.5, 3.0, 3.5, 4.0, 4.5})
 ALLOWED_ERP_FLOORS: frozenset[float] = frozenset({-0.025, -0.020, -0.015, -0.010, -0.005, 0.0})
 ALLOWED_REBALANCE_THRESHOLDS: frozenset[float] = frozenset({0.20, 0.25, 0.35, 0.40, 0.50, 0.75})
 ALLOWED_ADD_COOLDOWN_DAYS: frozenset[int] = frozenset({5, 10, 15})
 ALLOWED_MAX_MOMENTUM_SCORES: frozenset[int] = frozenset({5, 6})
+ALLOWED_SIGNAL_COUNTS: frozenset[int] = frozenset({1, 2, 3})
 
 ExpectedEffect = Literal[
     "reduce_drawdown",

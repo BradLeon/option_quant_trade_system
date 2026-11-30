@@ -1509,8 +1509,96 @@ class IBKRProvider(DataProvider, AccountProvider):
     ) -> list[MacroData]:
         """Get macro economic data.
 
-        Uses historical data for index symbols like VIX.
+        Uses historical data for index symbols like VIX, and routes FRED-only
+        macro/bond series directly to the official FRED REST API.
         """
+        # 0) FRED 专属债市/宏观序列直连官方 FRED API（避免向 IBKR TWS 发无效的 IND 查询触发 Error 200）
+        fred_series = {"DFF", "DGS2", "DFII10", "T10YIE", "T10Y2Y", "BAA10Y", "BAMLH0A0HYM2"}
+        if indicator.upper() in fred_series:
+            cache_key = (indicator.upper(), start_date, end_date)
+            fred_cache = getattr(self, "_fred_macro_cache", None)
+            if fred_cache is None:
+                fred_cache = {}
+                self._fred_macro_cache = fred_cache
+            if cache_key in fred_cache:
+                return fred_cache[cache_key]
+            try:
+                import json
+                import os
+                import urllib.request
+                from pathlib import Path
+
+                # 确保在无状态 cron / CLI 运行时自动加载项目根目录 .env 中的 FRED_API_KEY
+                if not os.environ.get("FRED_API_KEY"):
+                    try:
+                        from dotenv import load_dotenv
+
+                        load_dotenv(override=False)
+                    except Exception:
+                        env_file = Path.cwd() / ".env"
+                        if env_file.exists():
+                            for raw_line in env_file.read_text(encoding="utf-8").splitlines():
+                                ln = raw_line.strip()
+                                if ln and not ln.startswith("#") and "=" in ln:
+                                    ek, ev = ln.split("=", 1)
+                                    os.environ.setdefault(ek.strip(), ev.strip().strip('"').strip("'"))
+
+                fred_key = (os.environ.get("FRED_API_KEY") or "").strip().strip("'").strip('"')
+                if fred_key:
+                    url = (
+                        f"https://api.stlouisfed.org/fred/series/observations"
+                        f"?series_id={indicator.upper()}&api_key={fred_key}&file_type=json"
+                        f"&observation_start={start_date.isoformat()}&observation_end={end_date.isoformat()}"
+                    )
+                    openers = [
+                        urllib.request.build_opener(),
+                        urllib.request.build_opener(urllib.request.ProxyHandler({})),
+                    ]
+                    if not os.environ.get("HTTPS_PROXY") and not os.environ.get("HTTP_PROXY"):
+                        openers.append(
+                            urllib.request.build_opener(
+                                urllib.request.ProxyHandler(
+                                    {"http": "http://127.0.0.1:7897", "https": "http://127.0.0.1:7897"}
+                                )
+                            )
+                        )
+                    payload = None
+                    for opener in openers:
+                        try:
+                            with opener.open(url, timeout=15) as resp:
+                                payload = json.loads(resp.read().decode("utf-8"))
+                            break
+                        except Exception:
+                            continue
+                    if payload is not None:
+                        out_fred: list[MacroData] = []
+                        for obs in payload.get("observations") or []:
+                            ds = str(obs.get("date") or "").strip()
+                            vs = str(obs.get("value") or "").strip()
+                            if not ds or not vs or vs == ".":
+                                continue
+                            dt_obs = date.fromisoformat(ds)
+                            val_obs = float(vs)
+                            if start_date <= dt_obs <= end_date:
+                                out_fred.append(
+                                    MacroData.from_kline(
+                                        indicator=indicator,
+                                        data_date=dt_obs,
+                                        open_=val_obs,
+                                        high=val_obs,
+                                        low=val_obs,
+                                        close=val_obs,
+                                        volume=None,
+                                        source="FRED",
+                                    )
+                                )
+                        if out_fred:
+                            fred_cache[cache_key] = out_fred
+                            return out_fred
+            except Exception as f_err:
+                logger.warning(f"Online FRED fetch failed for {indicator}: {f_err}")
+            return []
+
         # For indices like ^VIX / ^VIX3M, map Yahoo-style caret symbols to IBKR format
         symbol_map = {
             "^VIX": "VIX",
@@ -1568,7 +1656,7 @@ class IBKRProvider(DataProvider, AccountProvider):
         except Exception as e:
             logger.warning(f"Could not get macro data for {indicator} from IBKR: {e}")
 
-        # Fallback to YahooProvider when IBKR lacks index historical subscription (e.g. ^VIX3M on paper)
+        # 1) Fallback to YahooProvider when IBKR lacks index historical subscription (e.g. ^VIX3M on paper)
         try:
             from src.data.providers.yahoo_provider import YahooProvider
 

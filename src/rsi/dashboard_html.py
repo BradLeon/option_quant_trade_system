@@ -537,6 +537,7 @@ function effectLabel(e) {{
 function modPills(kw) {{
   const pills = [];
   if (kw?.execution_guard?.enabled) pills.push('<span class="badge green">⚡ 不对称风控执行(慢加仓/快减仓)</span>');
+  if (kw?.forward_bond?.enabled) pills.push('<span class="badge blue">🏦 债市前瞻定价刹车(DGS2/实际利率/通胀/OAS)</span>');
   if (kw?.liquidity?.enabled) pills.push('<span class="badge blue">💧 宏观流动性刹车</span>');
   if (kw?.valuation?.enabled) pills.push('<span class="badge purple">🌡️ 纳指估值分位</span>');
   if (kw?.erp?.enabled) pills.push('<span class="badge amber">⚖️ 流动性×估值 ERP</span>');

@@ -52,6 +52,7 @@ class LiveExecutionResult:
     market_snapshot: MarketSnapshot | None = None
     portfolio_state: PortfolioState | None = None
     trace: ExecutionLog = field(default_factory=ExecutionLog)
+    strategy_context: dict[str, Any] = field(default_factory=dict)
 
 
 class LiveStrategyExecutor:
@@ -158,6 +159,8 @@ class LiveStrategyExecutor:
 
         # ── Step 4: Call strategy (after restoring persisted cooldown state) ──
         self._restore_strategy_state(market)
+        if hasattr(self._strategy, "_live_context_mode"):
+            self._strategy._live_context_mode = True
         try:
             signals = self._strategy.generate_signals(
                 market, port_state, self._dp
@@ -253,6 +256,15 @@ class LiveStrategyExecutor:
         )
         self.last_plan = plan
 
+        strategy_context = self._build_strategy_context(
+            market=market,
+            port_state=port_state,
+            signals_generated=signals_count,
+            final_signals=signals,
+            orders_planned=len(orders),
+            trace=trace,
+        )
+
         result = self._make_result(
             signals_generated=signals_count,
             signals_after_risk=filtered_count,
@@ -260,6 +272,7 @@ class LiveStrategyExecutor:
             market_snapshot=market,
             portfolio_state=port_state,
             trace=trace,
+            strategy_context=strategy_context,
         )
 
         trace.record(
@@ -503,6 +516,131 @@ class LiveStrategyExecutor:
         )
         return exit_signals + new_sweep_exits + other_signals
 
+    def _build_strategy_context(
+        self,
+        market: MarketSnapshot,
+        port_state: PortfolioState,
+        signals_generated: int,
+        final_signals: list[Signal],
+        orders_planned: int,
+        trace: ExecutionLog,
+    ) -> dict[str, Any]:
+        """Collect complete strategy decision conditions and human-readable rationale.
+
+        Captures all strategy layers (L0 momentum, Tier 1~3 SmartRisk, Tier 4 macro/bond
+        pricing, P0/P1 execution guard, and risk guards) so logs, daily snapshots, and
+        Feishu push cards clearly explain why an order was or was not executed.
+        """
+        raw_detail: dict[str, Any] = {}
+        try:
+            if hasattr(self._strategy, "on_day_end"):
+                detail = self._strategy.on_day_end(market, port_state, self._dp)
+                if isinstance(detail, dict):
+                    raw_detail = dict(detail)
+        except Exception:
+            pass
+        if not raw_detail and hasattr(self._strategy, "_last_signal_detail"):
+            detail = getattr(self._strategy, "_last_signal_detail", None)
+            if isinstance(detail, dict):
+                raw_detail = dict(detail)
+
+        ctx: dict[str, Any] = {
+            k: v for k, v in raw_detail.items() if not str(k).startswith("_")
+        }
+
+        # Extract risk-guard filtered reasons from trace if any
+        risk_filtered_reasons: list[str] = []
+        for entry in trace.entries:
+            if entry.step.startswith("risk_guards:") and entry.detail.get("filtered", 0) > 0:
+                pos_list = entry.detail.get("positions")
+                if isinstance(pos_list, list):
+                    risk_filtered_reasons.extend(str(x) for x in pos_list)
+                else:
+                    risk_filtered_reasons.append(
+                        f"{entry.step}: 过滤 {entry.detail.get('filtered')} 个信号"
+                    )
+        if risk_filtered_reasons:
+            ctx["risk_filtered_reasons"] = risk_filtered_reasons
+
+        # Record surviving signal reasons
+        if final_signals:
+            ctx["signal_reasons"] = [
+                f"{s.type.value.upper()} {s.instrument.symbol} qty={s.target_quantity}: {s.reason}"
+                for s in final_signals
+            ]
+
+        # Build concise human-readable decision_summary explaining order / no-order rationale
+        ctx["decision_summary"] = self._summarize_decision(
+            ctx=ctx,
+            signals_generated=signals_generated,
+            final_signals=final_signals,
+            orders_planned=orders_planned,
+            risk_filtered_reasons=risk_filtered_reasons,
+        )
+        return ctx
+
+    @staticmethod
+    def _summarize_decision(
+        ctx: dict[str, Any],
+        signals_generated: int,
+        final_signals: list[Signal],
+        orders_planned: int,
+        risk_filtered_reasons: list[str],
+    ) -> str:
+        """Produce a 1-sentence Chinese summary explaining why orders ran or were skipped."""
+        if orders_planned > 0 and final_signals:
+            reasons = [s.reason for s in final_signals if s.reason]
+            eg = ctx.get("execution_guard") or {}
+            prefix = ""
+            if eg.get("mode") == "fast_derisk" and eg.get("cooldown_bypassed"):
+                prefix = "P0 快速减仓(免冷却)触发；"
+            elif eg.get("mode") == "slow_add":
+                prefix = "满足加仓阈值与冷却期；"
+            return prefix + "；".join(reasons[:3])
+
+        if signals_generated > 0 and not final_signals:
+            if risk_filtered_reasons:
+                return f"生成 {signals_generated} 个信号，但被风控拦截: " + "；".join(risk_filtered_reasons[:2])
+            return f"生成 {signals_generated} 个信号，但被风控/防重复卖出拦截"
+
+        if ctx.get("data_available") is False:
+            return "行情数据不可用，安全保护保持现有持仓（不下单）"
+
+        target_pct = ctx.get("target_pct")
+        score = ctx.get("momentum_score")
+        eg = ctx.get("execution_guard") or {}
+        mode = eg.get("mode")
+
+        if target_pct is not None and float(target_pct) <= 0.0:
+            if mode == "flat" or ctx.get("current_pct") in (None, 0, 0.0):
+                score_str = f"动量分 {score}/7，" if score is not None else ""
+                return f"{score_str}目标仓位 0.00x，空仓观望（不开仓）"
+            return "目标仓位 0.00x，无剩余持仓可平"
+
+        if mode in ("fast_derisk", "slow_add"):
+            cur = float(eg.get("current_pct", 0.0))
+            tgt = float(eg.get("target_pct", 0.0))
+            delta = float(eg.get("delta_pct", 0.0))
+            thresh = float(eg.get("effective_threshold", 0.0))
+            if eg.get("threshold_triggered") is False:
+                return (
+                    f"当前仓位 {cur:.2f}x → 目标 {tgt:.2f}x（偏离 {delta:+.2f}x），"
+                    f"未超过调仓阈值 ±{thresh:.2f}x，维持持仓"
+                )
+            if eg.get("cooldown_passed") is False:
+                cd = eg.get("effective_cooldown_days")
+                bd = eg.get("busdays_since_rebalance")
+                bd_str = f"已过 {bd}/{cd} 交易日" if bd is not None else f"间隔要求 {cd} 交易日"
+                return (
+                    f"当前仓位 {cur:.2f}x → 目标 {tgt:.2f}x（偏离 {delta:+.2f}x），"
+                    f"加仓冷却期未满（{bd_str}），暂缓加仓"
+                )
+
+        if target_pct is not None and ctx.get("entry_allowed") is False:
+            return f"目标仓位 {float(target_pct):.2f}x，但未满足入场条件（entry_allowed=False）"
+
+        return "无触发交易条件，保持当前仓位"
+
     def _make_result(
         self,
         signals_generated: int,
@@ -512,6 +650,7 @@ class LiveStrategyExecutor:
         market_snapshot: MarketSnapshot | None = None,
         portfolio_state: PortfolioState | None = None,
         trace: ExecutionLog | None = None,
+        strategy_context: dict[str, Any] | None = None,
     ) -> LiveExecutionResult:
         return LiveExecutionResult(
             timestamp=datetime.now(),
@@ -522,4 +661,5 @@ class LiveStrategyExecutor:
             market_snapshot=market_snapshot,
             portfolio_state=portfolio_state,
             trace=trace or ExecutionLog(),
+            strategy_context=strategy_context or {},
         )

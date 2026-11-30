@@ -430,3 +430,206 @@ def test_ibkr_provider_get_macro_data_maps_vix3m_to_cboe_with_yahoo_fallback():
     assert len(rows) == 1
     assert rows[0].value == 19.5
     mock_yahoo.get_macro_data.assert_called_once_with("^VIX3M", date(2026, 11, 20), dt + timedelta(days=1))
+
+
+def test_forward_bond_pricing_modulator_single_and_multi_channel_resonance():
+    """Round 03 债市前瞻定价调节器验收：支持 DGS2 单通道预警与 DGS2+DFII10+OAS 多维共振分级封顶。"""
+    from src.strategy.signals.macro_valuation import BondPricingModulator, BondPricingModulatorConfig
+
+    dt = date(2022, 5, 10)
+    provider = MagicMock()
+
+    def _side(indicator, start_date, end_date):
+        if indicator == "DGS2":
+            return [
+                MacroData(indicator="DGS2", date=dt - timedelta(days=70 - i), value=1.5 + i * 0.025, close=1.5 + i * 0.025)
+                for i in range(70)
+            ]
+        if indicator == "DFII10":
+            return [
+                MacroData(indicator="DFII10", date=dt - timedelta(days=70 - i), value=0.2 + i * 0.018, close=0.2 + i * 0.018)
+                for i in range(70)
+            ]
+        if indicator == "T10YIE":
+            return [
+                MacroData(indicator="T10YIE", date=dt - timedelta(days=70 - i), value=2.1, close=2.1)
+                for i in range(70)
+            ]
+        if indicator == "BAA10Y":
+            return [
+                MacroData(indicator="BAA10Y", date=dt - timedelta(days=70 - i), value=2.0 + i * 0.012, close=2.0 + i * 0.012)
+                for i in range(70)
+            ]
+        return []
+
+    provider.get_macro_data.side_effect = _side
+    market = MarketSnapshot(date=dt, prices={"QQQ": 310.0}, vix=24.0)
+
+    # 1) 单通道 DGS2: 触发 1 条 -> mild_cap = 2.0x
+    m_single = BondPricingModulator(
+        BondPricingModulatorConfig(enabled=True, use_dgs2=True, mild_cap=2.0, severe_cap=1.5)
+    )
+    d1 = m_single.evaluate(market, provider, current_target=2.5, symbol="QQQ")
+    assert d1.cap == 2.0
+    assert "dgs2" in d1.regime
+
+    # 2) 多通道共振 (DGS2 + DFII10 + Credit 同时报警, T10YIE 平稳): >=2 条触发 -> severe_cap = 1.5x
+    m_multi = BondPricingModulator(
+        BondPricingModulatorConfig(
+            enabled=True,
+            use_dgs2=True,
+            use_real_rate=True,
+            use_breakeven=True,
+            use_credit_spread=True,
+            min_signals_for_mild=1,
+            min_signals_for_severe=2,
+            mild_cap=2.0,
+            severe_cap=1.5,
+        )
+    )
+    d2 = m_multi.evaluate(market, provider, current_target=3.0, symbol="QQQ")
+    assert d2.cap == 1.5
+    assert d2.regime.startswith("severe_bond_pricing")
+    assert set(d2.detail["fired_channels"]) == {"dgs2", "dfii10", "credit_oas"}
+
+
+def test_leaps_smartrisk_real_rate_live_registration_and_risk_config():
+    """Round 03 优胜策略实盘验收：leaps_smartrisk_real_rate 无参实例化 + 对应风控 YAML 加载。"""
+    from src.business.trading.config.risk_config import RiskConfig
+    from src.strategy.versions.leaps_smartrisk_real_rate import LeapsSmartRiskRealRateStrategy
+
+    strat = StrategyRegistry.create("leaps_smartrisk_real_rate")
+    assert isinstance(strat, LeapsSmartRiskRealRateStrategy)
+    assert strat.name == "leaps_smartrisk_real_rate"
+    assert strat._execution_guard.enabled is True
+    assert strat._execution_guard.fast_derisk_bypass_cooldown is True
+    assert strat._execution_guard.add_cooldown_days == 5
+    fb = strat._macro_cfg.forward_bond
+    assert fb.enabled is True
+    assert fb.use_real_rate is True
+    assert fb.use_dgs2 is False and fb.use_breakeven is False and fb.use_credit_spread is False
+    assert fb.real_rate_min_level == 1.0 and fb.real_rate_hike_bps == 0.35
+    assert fb.mild_cap == 2.0 and fb.max_momentum_score == 6
+
+    rc = RiskConfig.load("leaps_smartrisk_real_rate")
+    assert rc.max_order_value_pct == 0.50
+    assert rc.max_margin_utilization == 0.90
+
+
+def test_live_strategy_context_snapshot_and_feishu_card_explain_decisions():
+    """实盘上下文闭环验收：空仓观望/加仓冷却/P0快速减仓均在日志、快照和飞书卡片中完整解释缘由。"""
+    from datetime import datetime
+    from types import SimpleNamespace
+
+    from src.business.notification.formatters.strategy_formatter import StrategyFormatter
+    from src.business.trading.live_executor import LiveExecutionResult, LiveStrategyExecutor
+    from src.business.trading.models.snapshot import LiveDailySnapshot
+    from src.strategy.execution_log import ExecutionLog
+
+    # 1) 验证 BondPricingModulator 输出 dfii10_sma 与 inspect()
+    dt = date(2026, 11, 27)
+    vals = [1.80] * 60 + [2.30] * 30
+    dfii_bars = [
+        MacroData(indicator="DFII10", date=dt - timedelta(days=len(vals) - 1 - i), value=v, close=v)
+        for i, v in enumerate(vals)
+    ]
+    provider = MagicMock()
+    provider.get_macro_data.side_effect = lambda ind, s, e: dfii_bars if ind == "DFII10" else []
+    market = MarketSnapshot(date=dt, prices={"QQQ": 638.0}, vix=26.8)
+    strat = StrategyRegistry.create("leaps_smartrisk_real_rate")
+    strat._live_context_mode = True
+    # 模拟空仓观望日（target_pct=0），验证仍记录 DFII10 状态
+    cached_result = {
+        "symbol": "QQQ",
+        "target_pct": 0.0,
+        "raw_target": 0.0,
+        "momentum_score": 1,
+        "score_detail": "C>SMA20✗ C>SMA50✗ C>SMA200✗ SMA20>50✗ SMA50>200✓ MOM20d✗ MOM60d✗",
+        "data_available": True,
+        "entry_allowed": False,
+        "vix": 26.8,
+        "_smartrisk_filtered": True,
+    }
+    strat._momentum.compute = lambda m, dp: cached_result
+    strat._apply_smartrisk_filters(market, provider)
+    detail = cached_result
+    assert detail["macro_regimes"]["forward_bond"].startswith("skipped_zero_target(")
+    fb_detail = detail["macro_details"]["forward_bond"]
+    assert fb_detail["dfii10"] == 2.3
+    assert fb_detail["dfii10_sma"] is not None
+    assert fb_detail["dfii10_chg"] == 0.5
+
+    # 2) 验证决策缘由总结：空仓观望 vs 加仓冷却拦截 vs P0 快速减仓
+    s_flat = LiveStrategyExecutor._summarize_decision(
+        ctx={"target_pct": 0.0, "momentum_score": 1, "execution_guard": {"mode": "flat"}},
+        signals_generated=0, final_signals=[], orders_planned=0, risk_filtered_reasons=[],
+    )
+    assert "动量分 1/7" in s_flat and "空仓观望" in s_flat
+
+    s_cool = LiveStrategyExecutor._summarize_decision(
+        ctx={
+            "target_pct": 2.0,
+            "execution_guard": {
+                "mode": "slow_add",
+                "current_pct": 1.2,
+                "target_pct": 2.0,
+                "delta_pct": 0.8,
+                "effective_threshold": 0.25,
+                "effective_cooldown_days": 5,
+                "busdays_since_rebalance": 2,
+                "threshold_triggered": True,
+                "cooldown_passed": False,
+            },
+        },
+        signals_generated=0, final_signals=[], orders_planned=0, risk_filtered_reasons=[],
+    )
+    assert "冷却期未满" in s_cool and "2/5" in s_cool
+
+    # 3) 验证 LiveDailySnapshot 持久化 roundtrip 与 Feishu 卡片渲染
+    full_ctx = {
+        "momentum_score": 5,
+        "score_detail": "C>SMA20✓ C>SMA50✓ C>SMA200✓ SMA20>50✓ SMA50>200✓ MOM20d✗ MOM60d✗",
+        "raw_target": 2.5,
+        "before_macro_target": 2.5,
+        "target_pct": 2.0,
+        "current_pct": 2.4,
+        "vix3m": 20.0,
+        "vixterm_ratio": 0.92,
+        "panic_regime": "normal",
+        "bear_regime": "normal",
+        "macro_regimes": {"forward_bond": "mild_bond_pricing(dfii10)"},
+        "macro_details": {
+            "forward_bond": {"dfii10": 2.3, "dfii10_sma": 2.05, "dfii10_chg": 0.5}
+        },
+        "execution_guard": {
+            "mode": "fast_derisk",
+            "delta_pct": -0.4,
+            "effective_threshold": 0.25,
+            "effective_cooldown_days": 0,
+            "cooldown_bypassed": True,
+        },
+        "decision_summary": "P0 快速减仓(免冷却)触发；触发 DFII10 刹车封顶至 2.00x",
+    }
+    exec_result = LiveExecutionResult(
+        timestamp=datetime(2026, 11, 27, 23, 0, 0),
+        signals_generated=1,
+        signals_after_risk=1,
+        orders_planned=1,
+        market_snapshot=market,
+        portfolio_state=SimpleNamespace(nlv=1_000_000.0, cash=200_000.0, margin_used=100_000.0, position_count=0, positions=[]),
+        trace=ExecutionLog(),
+        strategy_context=full_ctx,
+    )
+    snap = LiveDailySnapshot.from_execution_result(exec_result, "leaps_smartrisk_real_rate", ["QQQ"], "paper")
+    restored = LiveDailySnapshot.from_dict(snap.to_dict())
+    assert restored.strategy_context["macro_details"]["forward_bond"]["dfii10"] == 2.3
+    assert "P0 快速减仓" in restored.strategy_context["decision_summary"]
+
+    card = StrategyFormatter().format_strategy_result(
+        exec_result, "leaps_smartrisk_real_rate", ["QQQ"], "paper", dry_run=True
+    )
+    card_text = "\n".join(str(el) for el in card["elements"])
+    assert "策略决策上下文" in card_text
+    assert "DFII10=2.30%" in card_text
+    assert "P0 快速减仓(免冷却)" in card_text
+    assert "Tier4压仓 2.50x→**2.00x**" in card_text

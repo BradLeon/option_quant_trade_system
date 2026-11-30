@@ -266,8 +266,9 @@ def _create_leaps_smartrisk(**kwargs) -> StrategyProtocol:
 
 
 def _create_leaps_macro_smartrisk(**kwargs) -> StrategyProtocol:
-    """LEAPS + Macro SmartRisk: 3-tier SmartRisk + pluggable Tier 4 liquidity/valuation/ERP."""
+    """LEAPS + Macro SmartRisk: 3-tier SmartRisk + pluggable Tier 4 liquidity/valuation/ERP/forward_bond."""
     from src.strategy.signals.macro_valuation import (
+        BondPricingModulatorConfig,
         ERPModulatorConfig,
         LiquidityModulatorConfig,
         ValuationModulatorConfig,
@@ -287,6 +288,7 @@ def _create_leaps_macro_smartrisk(**kwargs) -> StrategyProtocol:
         ("liquidity", LiquidityModulatorConfig),
         ("valuation", ValuationModulatorConfig),
         ("erp", ERPModulatorConfig),
+        ("forward_bond", BondPricingModulatorConfig),
         ("execution_guard", ExecutionGuardConfig),
         ("panic", PanicBreakerConfig),
         ("bear", BearLimiterConfig),
@@ -301,18 +303,74 @@ def _create_leaps_macro_smartrisk(**kwargs) -> StrategyProtocol:
 
 def _create_leaps_smartrisk_fast_derisk(**kwargs) -> StrategyProtocol:
     """RSI Round 02 优胜策略 (r02_p0_fast_derisk): 3-Tier SmartRisk + 不对称冷却期（减仓免冷却，加仓保留5日冷却）。"""
-    merged = {
-        "name": "leaps_smartrisk_fast_derisk",
-        "execution_guard": {
-            "enabled": True,
-            "fast_derisk_bypass_cooldown": True,
-            "rebalance_up_threshold": 0.25,
-            "rebalance_down_threshold": 0.25,
-            "add_cooldown_days": 5,
-        },
-    }
-    merged.update(kwargs)
-    return _create_leaps_macro_smartrisk(**merged)
+    from src.strategy.signals.macro_valuation import (
+        BondPricingModulatorConfig,
+        ERPModulatorConfig,
+        LiquidityModulatorConfig,
+        ValuationModulatorConfig,
+    )
+    from src.strategy.versions.leaps_macro_smartrisk import ExecutionGuardConfig
+    from src.strategy.versions.leaps_smartrisk import (
+        BearLimiterConfig,
+        PanicBreakerConfig,
+    )
+    from src.strategy.versions.leaps_smartrisk_fast_derisk import (
+        LeapsSmartRiskFastDeriskConfig,
+        LeapsSmartRiskFastDeriskStrategy,
+    )
+
+    cfg_kwargs = dict(kwargs)
+    for key, cls in (
+        ("execution_guard", ExecutionGuardConfig),
+        ("liquidity", LiquidityModulatorConfig),
+        ("valuation", ValuationModulatorConfig),
+        ("erp", ERPModulatorConfig),
+        ("forward_bond", BondPricingModulatorConfig),
+        ("panic", PanicBreakerConfig),
+        ("bear", BearLimiterConfig),
+    ):
+        if key in cfg_kwargs and isinstance(cfg_kwargs[key], dict):
+            cfg_kwargs[key] = cls(**cfg_kwargs[key])
+
+    cfg_kwargs.setdefault("name", "leaps_smartrisk_fast_derisk")
+    config = LeapsSmartRiskFastDeriskConfig(**cfg_kwargs)
+    return LeapsSmartRiskFastDeriskStrategy(config)
+
+
+def _create_leaps_smartrisk_real_rate(**kwargs) -> StrategyProtocol:
+    """RSI Round 03 优胜策略 (r03_real_rate_dfii10_p0): 3-Tier SmartRisk + P0 快减仓 + 10Y 实际利率 (DFII10) 前瞻护栏。"""
+    from src.strategy.signals.macro_valuation import (
+        BondPricingModulatorConfig,
+        ERPModulatorConfig,
+        LiquidityModulatorConfig,
+        ValuationModulatorConfig,
+    )
+    from src.strategy.versions.leaps_macro_smartrisk import ExecutionGuardConfig
+    from src.strategy.versions.leaps_smartrisk import (
+        BearLimiterConfig,
+        PanicBreakerConfig,
+    )
+    from src.strategy.versions.leaps_smartrisk_real_rate import (
+        LeapsSmartRiskRealRateConfig,
+        LeapsSmartRiskRealRateStrategy,
+    )
+
+    cfg_kwargs = dict(kwargs)
+    for key, cls in (
+        ("execution_guard", ExecutionGuardConfig),
+        ("forward_bond", BondPricingModulatorConfig),
+        ("liquidity", LiquidityModulatorConfig),
+        ("valuation", ValuationModulatorConfig),
+        ("erp", ERPModulatorConfig),
+        ("panic", PanicBreakerConfig),
+        ("bear", BearLimiterConfig),
+    ):
+        if key in cfg_kwargs and isinstance(cfg_kwargs[key], dict):
+            cfg_kwargs[key] = cls(**cfg_kwargs[key])
+
+    cfg_kwargs.setdefault("name", "leaps_smartrisk_real_rate")
+    config = LeapsSmartRiskRealRateConfig(**cfg_kwargs)
+    return LeapsSmartRiskRealRateStrategy(config)
 
 
 def _create_leaps_short_put_v3(**kwargs) -> StrategyProtocol:
@@ -464,6 +522,7 @@ _REGISTRY: dict[str, Any] = {
     "leaps_smartrisk": _create_leaps_smartrisk,
     "leaps_macro_smartrisk": _create_leaps_macro_smartrisk,
     "leaps_smartrisk_fast_derisk": _create_leaps_smartrisk_fast_derisk,
+    "leaps_smartrisk_real_rate": _create_leaps_smartrisk_real_rate,
 
     # LEAPS V3 (LEAPS + short put overlay)
     "leaps_short_put_v3": _create_leaps_short_put_v3,

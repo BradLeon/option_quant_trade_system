@@ -18,6 +18,7 @@ import json
 import logging
 import os
 import re
+import urllib.error
 import urllib.request
 from dataclasses import dataclass, field
 from datetime import date
@@ -39,6 +40,7 @@ from src.rsi.models import (
     ALLOWED_RATE_BPS,
     ALLOWED_RATE_LEVELS,
     ALLOWED_REBALANCE_THRESHOLDS,
+    ALLOWED_SIGNAL_COUNTS,
     ALLOWED_SMA_DAYS,
     DiagnosticReport,
     EVOLUTION_END_DATE,
@@ -184,9 +186,17 @@ class OpenAICompatibleBrainAdapter:
             },
             method="POST",
         )
-        with urllib.request.urlopen(req, timeout=self._timeout) as resp:
-            data = json.loads(resp.read().decode("utf-8"))
-        return str(data["choices"][0]["message"]["content"])
+        try:
+            with urllib.request.urlopen(req, timeout=self._timeout) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+            return str(data["choices"][0]["message"]["content"])
+        except urllib.error.HTTPError as exc:
+            err_body = ""
+            try:
+                err_body = exc.read().decode("utf-8", errors="ignore")[:500]
+            except Exception:
+                pass
+            raise RuntimeError(f"HTTP {exc.code} ({self._model}): {err_body or exc.reason}") from exc
 
     def propose_candidates(
         self,
@@ -194,24 +204,33 @@ class OpenAICompatibleBrainAdapter:
         context: dict[str, Any],
         max_candidates: int = 3,
     ) -> list[dict[str, Any]]:
-        raw = self._chat(
-            system_prompt=(
-                "你是资深量化投资研究员，负责提出结构化、抗过拟合、符合标准离散参数网格的策略改进假设。"
-                "必须严格返回 JSON 对象: {\"candidates\": [...]}。"
-            ),
-            user_prompt=prompt,
-            json_mode=True,
-        )
-        parsed = json.loads(_strip_json_fences(raw))
-        items = parsed.get("candidates", parsed if isinstance(parsed, list) else [])
-        return list(items)[:max_candidates]
+        try:
+            raw = self._chat(
+                system_prompt=(
+                    "你是资深量化投资研究员，负责提出结构化、抗过拟合、符合标准离散参数网格的策略改进假设。"
+                    "必须严格返回 JSON 对象: {\"candidates\": [...]}。"
+                ),
+                user_prompt=prompt,
+                json_mode=True,
+            )
+            parsed = json.loads(_strip_json_fences(raw))
+            items = parsed.get("candidates", parsed if isinstance(parsed, list) else [])
+            if items:
+                return list(items)[:max_candidates]
+        except Exception as exc:
+            logger.warning(f"LLM API propose failed ({exc}); falling back to DiagnosticGuidedBrainAdapter.")
+        return DiagnosticGuidedBrainAdapter().propose_candidates(prompt, context, max_candidates=max_candidates)
 
     def reflect_round(self, prompt: str, round_payload: dict[str, Any]) -> str:
-        return self._chat(
-            system_prompt="你是量化研究错题本管理员，请用简洁大白话总结本轮成败规律与下轮建议（Markdown 列表）。",
-            user_prompt=prompt,
-            json_mode=False,
-        )
+        try:
+            return self._chat(
+                system_prompt="你是量化研究错题本管理员，请用简洁大白话总结本轮成败规律与下轮建议（Markdown 列表）。",
+                user_prompt=prompt,
+                json_mode=False,
+            )
+        except Exception as exc:
+            logger.warning(f"LLM API reflect failed ({exc}); falling back to deterministic reflection.")
+            return PlaybookCurator.format_deterministic_reflection(round_payload)
 
 
 def resolve_default_brain_adapter() -> BrainAdapter:
@@ -447,6 +466,163 @@ class DiagnosticGuidedBrainAdapter:
             },
             "tags": {"TIGHTENING", "HIGH", "COMPRESSED", "execution_guard", "liquidity"},
         },
+        {
+            "slug": "dgs2_fed_shadow_p0",
+            "title": "债市前瞻单因子①：2Y美债政策影子(DGS2) + P0快减仓",
+            "hypothesis": "用实时反应CPI/PCE/非农预期差的2年期美债(DGS2>=2.5%且60日跳升>=50bps、趋势裂痕score<=6)替代滞后的美联储决议落地，提前压降高倍杠杆至2.0x，并继承P0减仓免冷却基底",
+            "expected_effect": "improve_calmar",
+            "strategy_kwargs": {
+                "execution_guard": {
+                    "enabled": True,
+                    "fast_derisk_bypass_cooldown": True,
+                    "rebalance_up_threshold": 0.25,
+                    "rebalance_down_threshold": 0.25,
+                    "add_cooldown_days": 5,
+                },
+                "forward_bond": {
+                    "enabled": True,
+                    "lookback_days": 60,
+                    "sma_days": 50,
+                    "use_dgs2": True,
+                    "dgs2_hike_bps": 0.50,
+                    "dgs2_min_level": 2.5,
+                    "min_signals_for_mild": 1,
+                    "min_signals_for_severe": 2,
+                    "mild_cap": 2.0,
+                    "severe_cap": 1.5,
+                    "max_momentum_score": 6,
+                },
+            },
+            "tags": {"TIGHTENING", "forward_bond", "dgs2"},
+        },
+        {
+            "slug": "real_rate_dfii10_p0",
+            "title": "债市前瞻单因子②：10Y实际利率冲击(DFII10) + P0快减仓",
+            "hypothesis": "剥离名义利率噪音，直击长久期科技股与LEAPS估值的真实杀手——10Y TIPS实际利率(DFII10>=1.0%且60日上行>=35bps、score<=6)触发2.0x封顶，在负实际利率QE牛市中完全不误伤",
+            "expected_effect": "improve_calmar",
+            "strategy_kwargs": {
+                "execution_guard": {
+                    "enabled": True,
+                    "fast_derisk_bypass_cooldown": True,
+                    "rebalance_up_threshold": 0.25,
+                    "rebalance_down_threshold": 0.25,
+                    "add_cooldown_days": 5,
+                },
+                "forward_bond": {
+                    "enabled": True,
+                    "lookback_days": 60,
+                    "sma_days": 50,
+                    "use_real_rate": True,
+                    "real_rate_hike_bps": 0.35,
+                    "real_rate_min_level": 1.0,
+                    "min_signals_for_mild": 1,
+                    "min_signals_for_severe": 2,
+                    "mild_cap": 2.0,
+                    "severe_cap": 1.5,
+                    "max_momentum_score": 6,
+                },
+            },
+            "tags": {"TIGHTENING", "HIGH", "forward_bond", "dfii10"},
+        },
+        {
+            "slug": "fisher_real_bei_p0",
+            "title": "债市费雪双因子：10Y实际利率(DFII10) × 盈亏平衡通胀(T10YIE) + P0",
+            "hypothesis": "按费雪方程将10Y名义美债拆解为实际利率(DFII10)与通胀预期(T10YIE)：单通道升温且score<=6时温和限幅2.0x，再通胀与实际资金成本双杀共振时严厉限幅1.5x",
+            "expected_effect": "improve_sharpe",
+            "strategy_kwargs": {
+                "execution_guard": {
+                    "enabled": True,
+                    "fast_derisk_bypass_cooldown": True,
+                    "rebalance_up_threshold": 0.25,
+                    "rebalance_down_threshold": 0.25,
+                    "add_cooldown_days": 5,
+                },
+                "forward_bond": {
+                    "enabled": True,
+                    "lookback_days": 60,
+                    "sma_days": 50,
+                    "use_real_rate": True,
+                    "real_rate_hike_bps": 0.35,
+                    "real_rate_min_level": 1.0,
+                    "use_breakeven": True,
+                    "breakeven_hike_bps": 0.25,
+                    "breakeven_min_level": 2.3,
+                    "min_signals_for_mild": 1,
+                    "min_signals_for_severe": 2,
+                    "mild_cap": 2.0,
+                    "severe_cap": 1.5,
+                    "max_momentum_score": 6,
+                },
+            },
+            "tags": {"TIGHTENING", "COMPRESSED", "forward_bond", "t10yie"},
+        },
+        {
+            "slug": "credit_oas_widen_p0",
+            "title": "债市前瞻单因子③：企业信用利差/高收益债OAS走阔 + P0快减仓",
+            "hypothesis": "剥离国债久期干扰，直接监测企业债信用利差(BAA10Y/高收益债OAS高于均线且60日显著走阔>=25bps、score<=6)，在真实企业融资环境恶化初期提前降杠杆至2.0x",
+            "expected_effect": "reduce_drawdown",
+            "strategy_kwargs": {
+                "execution_guard": {
+                    "enabled": True,
+                    "fast_derisk_bypass_cooldown": True,
+                    "rebalance_up_threshold": 0.25,
+                    "rebalance_down_threshold": 0.25,
+                    "add_cooldown_days": 5,
+                },
+                "forward_bond": {
+                    "enabled": True,
+                    "lookback_days": 60,
+                    "sma_days": 50,
+                    "use_credit_spread": True,
+                    "credit_widen_bps": 0.25,
+                    "credit_min_level": 2.5,
+                    "min_signals_for_mild": 1,
+                    "min_signals_for_severe": 2,
+                    "mild_cap": 2.0,
+                    "severe_cap": 1.5,
+                    "max_momentum_score": 6,
+                },
+            },
+            "tags": {"TIGHTENING", "forward_bond", "credit_oas"},
+        },
+        {
+            "slug": "bond_4ch_resonance_p0",
+            "title": "债市四维前瞻共振雷达(DGS2+实际利率+通胀预期+信用OAS) + P0",
+            "hypothesis": "综合2Y政策影子、10Y实际利率、10Y通胀预期与信用OAS四大债市实时前瞻信号(20日灵敏窗口+score<=6确认)：任1项报警封顶2.0x，>=2项多维共振封顶1.5x，领先FOMC决议反应",
+            "expected_effect": "improve_calmar",
+            "strategy_kwargs": {
+                "execution_guard": {
+                    "enabled": True,
+                    "fast_derisk_bypass_cooldown": True,
+                    "rebalance_up_threshold": 0.25,
+                    "rebalance_down_threshold": 0.25,
+                    "add_cooldown_days": 5,
+                },
+                "forward_bond": {
+                    "enabled": True,
+                    "lookback_days": 20,
+                    "sma_days": 50,
+                    "use_dgs2": True,
+                    "dgs2_hike_bps": 0.40,
+                    "dgs2_min_level": 2.5,
+                    "use_real_rate": True,
+                    "real_rate_hike_bps": 0.35,
+                    "real_rate_min_level": 1.0,
+                    "use_breakeven": True,
+                    "breakeven_hike_bps": 0.20,
+                    "breakeven_min_level": 2.3,
+                    "use_credit_spread": True,
+                    "credit_widen_bps": 0.25,
+                    "credit_min_level": 2.5,
+                    "min_signals_for_mild": 1,
+                    "min_signals_for_severe": 2,
+                    "mild_cap": 2.0,
+                    "severe_cap": 1.5,
+                    "max_momentum_score": 6,
+                },
+            },
+            "tags": {"TIGHTENING", "HIGH", "COMPRESSED", "forward_bond"},
+        },
     ]
 
     def propose_candidates(
@@ -459,6 +635,20 @@ class DiagnosticGuidedBrainAdapter:
         round_num = int(context.get("round_num", 1))
         parent_id = str(context.get("parent_id", "leaps_smartrisk"))
 
+        # 若近期试验已有通过门禁的优胜基座，默认继承最优基座
+        recent_exps = context.get("recent_experiments") or []
+        passed_exps = [e for e in recent_exps if e.get("status") in ("GATE_PASSED", "LOCKBOX_PASSED")]
+        if passed_exps and parent_id == "leaps_smartrisk":
+            best_parent = max(passed_exps, key=lambda x: x.get("calmar", 0.0))
+            parent_id = str(best_parent["candidate_id"])
+
+        # 仅从「零、本轮人工指定研究主线」段落提取聚焦关键词（避免被白名单字段名误触发）
+        focus_tokens: set[str] = set()
+        if prompt and "【零、本轮人工指定研究主线" in prompt:
+            focus_part = prompt.split("【一、", 1)[0].lower()
+            if any(k in focus_part for k in ("债券", "债市", "dgs2", "dfii10", "t10yie", "oas", "forward_bond")):
+                focus_tokens.add("forward_bond")
+
         # 提取体检单最痛环境关键词，用于优先排序匹配痛点的假设
         pain_tokens: set[str] = set()
         for item in context.get("worst_macro_regimes") or []:
@@ -467,15 +657,16 @@ class DiagnosticGuidedBrainAdapter:
                 if tok in regime:
                     pain_tokens.add(tok)
 
-        scored: list[tuple[int, int, dict[str, Any]]] = []
+        scored: list[tuple[int, int, int, dict[str, Any]]] = []
         for idx, seed in enumerate(self.SEED_LIBRARY):
             fp = canonical_kwargs_fingerprint(seed["strategy_kwargs"])
             if fp in tried_fingerprints:
                 continue
+            focus_hit = 1 if (seed["tags"] & focus_tokens) else 0
             overlap = len(seed["tags"] & pain_tokens)
-            scored.append((-overlap, idx, seed))
+            scored.append((-focus_hit, -overlap, idx, seed))
 
-        scored.sort(key=lambda x: (x[0], x[1]))
+        scored.sort(key=lambda x: (x[0], x[1], x[2]))
 
         # 提取当前《错题本》与最痛环境作为显式参考溯源（透明展示给人类）
         playbook_headings: list[str] = list(context.get("playbook_headings") or [])
@@ -488,7 +679,7 @@ class DiagnosticGuidedBrainAdapter:
         )
 
         proposals: list[dict[str, Any]] = []
-        for _, _, seed in scored[:max_candidates]:
+        for _, _, _, seed in scored[:max_candidates]:
             refs: list[str] = []
             for h in playbook_headings:
                 if ("利率" in h or "leaps_vixterm" in h) and ("liquidity" in seed["strategy_kwargs"] or "erp" in seed["strategy_kwargs"]):
@@ -546,7 +737,7 @@ class HypothesisGenerator:
     def allowed_grid_schema() -> dict[str, Any]:
         return {
             "max_active_modulators": 2,
-            "available_blocks": ["liquidity", "valuation", "erp", "execution_guard"],
+            "available_blocks": ["liquidity", "valuation", "erp", "forward_bond", "execution_guard"],
             "lookback_days": sorted(ALLOWED_LOOKBACK_DAYS),
             "sma_days": sorted(ALLOWED_SMA_DAYS),
             "high_percentiles": sorted(ALLOWED_HIGH_PERCENTILES),
@@ -557,8 +748,31 @@ class HypothesisGenerator:
             "rate_levels": sorted(ALLOWED_RATE_LEVELS),
             "erp_floors": sorted(ALLOWED_ERP_FLOORS),
             "max_momentum_scores": sorted(ALLOWED_MAX_MOMENTUM_SCORES),
+            "signal_counts": sorted(ALLOWED_SIGNAL_COUNTS),
             "rebalance_thresholds": sorted(ALLOWED_REBALANCE_THRESHOLDS),
             "add_cooldown_days": sorted(ALLOWED_ADD_COOLDOWN_DAYS),
+            "forward_bond_fields": {
+                "enabled": True,
+                "lookback_days": "in lookback_days (20|60|120)",
+                "sma_days": "in sma_days (20|50|100|200)",
+                "use_dgs2": "bool (2Y Treasury policy shadow DGS2)",
+                "dgs2_hike_bps": "in rate_bps",
+                "dgs2_min_level": "in rate_levels",
+                "use_real_rate": "bool (10Y TIPS real yield DFII10)",
+                "real_rate_hike_bps": "in rate_bps",
+                "real_rate_min_level": "in rate_levels",
+                "use_breakeven": "bool (10Y breakeven inflation T10YIE)",
+                "breakeven_hike_bps": "in rate_bps",
+                "breakeven_min_level": "in rate_levels",
+                "use_credit_spread": "bool (corporate credit spread BAA10Y / HY OAS BAMLH0A0HYM2)",
+                "credit_widen_bps": "in rate_bps",
+                "credit_min_level": "in rate_levels",
+                "min_signals_for_mild": "in signal_counts (1|2|3)",
+                "min_signals_for_severe": "in signal_counts (1|2|3)",
+                "mild_cap": "in caps",
+                "severe_cap": "in caps",
+                "max_momentum_score": "null or in max_momentum_scores (5|6)",
+            },
         }
 
     def build_proposal_context(
@@ -605,20 +819,32 @@ class HypothesisGenerator:
             "tried_fingerprints": tried_fps,
         }
 
-    def build_proposal_prompt(self, context: dict[str, Any], max_candidates: int = 3) -> str:
+    def build_proposal_prompt(
+        self,
+        context: dict[str, Any],
+        max_candidates: int = 3,
+        focus_directive: str = "",
+    ) -> str:
         """生成可直接交给大模型或 Agent 的结构化中文研究提示词。"""
+        focus_sec = (
+            f"【零、本轮人工指定研究主线（最高优先级）】\n{focus_directive.strip()}\n\n"
+            if focus_directive.strip()
+            else ""
+        )
         return (
             f"请作为量化策略研究大脑，为第 {context['round_num']} 轮进化提出最多 {max_candidates} 个候选改进假设。\n\n"
+            f"{focus_sec}"
             f"【一、必须遵守的防过拟合纪律与参数白名单】\n"
             f"{json.dumps(context['allowed_grid'], ensure_ascii=False, indent=2)}\n"
-            f"- 严禁使用白名单之外的魔数参数；严禁同时启用超过 2 个调节器；严禁重复已试验过的参数组合。\n\n"
+            f"- 严禁使用白名单之外的魔数参数；严禁同时启用超过 2 个调节器；严禁重复已试验过的参数组合。\n"
+            f"- 注意：所有键名必须严格与白名单一致（例如启用债市前瞻模块用 `forward_bond`，启用执行层快减仓用 `execution_guard`）。\n\n"
             f"【二、当前基准/最优策略体检单】\n"
             f"{context['reference_summary'] or '暂无参考体检单，请围绕 leaps_smartrisk 的流动性/估值痛点提出首个假设。'}\n\n"
             f"【三、历史《错题本》与先验教训】\n"
             f"{context['playbook']}\n\n"
             f"【四、近期试验摘要】\n"
             f"{json.dumps(context['recent_experiments'], ensure_ascii=False, indent=2)}\n\n"
-            f"请输出 JSON: {{\"candidates\": [{{\"candidate_id\", \"title\", \"hypothesis\", "
+            f"请输出 JSON: {{\"candidates\": [{{\"candidate_id\", \"parent_id\", \"title\", \"hypothesis\", "
             f"\"expected_effect\" (reduce_drawdown|improve_sharpe|improve_calmar|improve_cagr), "
             f"\"referenced_lessons\" (引用的错题本条目标题列表), "
             f"\"strategy_kwargs\"}}]}}。"

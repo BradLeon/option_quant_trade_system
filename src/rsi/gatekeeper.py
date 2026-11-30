@@ -97,6 +97,7 @@ from src.rsi.models import (
     ALLOWED_RATE_BPS,
     ALLOWED_RATE_LEVELS,
     ALLOWED_REBALANCE_THRESHOLDS,
+    ALLOWED_SIGNAL_COUNTS,
     ALLOWED_SMA_DAYS,
     DiagnosticReport,
     EVOLUTION_END_DATE,
@@ -193,6 +194,21 @@ def _perturb_strategy_kwargs(kwargs: dict[str, Any], factor: float) -> dict[str,
         if "add_cooldown_days" in eg and eg["add_cooldown_days"] is not None:
             eg["add_cooldown_days"] = max(1, int(round(int(eg["add_cooldown_days"]) * factor)))
 
+    fb = out.get("forward_bond")
+    if isinstance(fb, dict) and fb.get("enabled"):
+        for k in (
+            "dgs2_hike_bps",
+            "dgs2_min_level",
+            "real_rate_hike_bps",
+            "real_rate_min_level",
+            "breakeven_hike_bps",
+            "breakeven_min_level",
+            "credit_widen_bps",
+            "credit_min_level",
+        ):
+            if k in fb and fb[k] is not None:
+                fb[k] = round(float(fb[k]) * factor, 4)
+
     return out
 
 
@@ -221,7 +237,7 @@ class AntiOverfitGatekeeper:
         kw = spec.strategy_kwargs or {}
 
         active_mods: list[str] = []
-        for mod_key in ("liquidity", "valuation", "erp", "execution_guard"):
+        for mod_key in ("liquidity", "valuation", "erp", "forward_bond", "execution_guard"):
             cfg = kw.get(mod_key)
             if isinstance(cfg, dict) and cfg.get("enabled"):
                 active_mods.append(mod_key)
@@ -305,6 +321,32 @@ class AntiOverfitGatekeeper:
                 violations.append(
                     f"execution_guard.add_cooldown_days={eg['add_cooldown_days']} 不在标准网格 {sorted(ALLOWED_ADD_COOLDOWN_DAYS)}"
                 )
+
+        fb = kw.get("forward_bond")
+        if isinstance(fb, dict) and fb.get("enabled"):
+            if "lookback_days" in fb and fb["lookback_days"] not in ALLOWED_LOOKBACK_DAYS:
+                violations.append(f"forward_bond.lookback_days={fb['lookback_days']} 不在标准网格 {sorted(ALLOWED_LOOKBACK_DAYS)}")
+            if "sma_days" in fb and fb["sma_days"] not in ALLOWED_SMA_DAYS:
+                violations.append(f"forward_bond.sma_days={fb['sma_days']} 不在标准网格 {sorted(ALLOWED_SMA_DAYS)}")
+            for rk in ("dgs2_hike_bps", "real_rate_hike_bps", "breakeven_hike_bps", "credit_widen_bps"):
+                if rk in fb and not _approx_in(fb[rk], ALLOWED_RATE_BPS):
+                    violations.append(f"forward_bond.{rk}={fb[rk]} 不在标准网格 {sorted(ALLOWED_RATE_BPS)}")
+            for lk in ("dgs2_min_level", "real_rate_min_level", "breakeven_min_level", "credit_min_level"):
+                if lk in fb and not _approx_in(fb[lk], ALLOWED_RATE_LEVELS):
+                    violations.append(f"forward_bond.{lk}={fb[lk]} 不在标准网格 {sorted(ALLOWED_RATE_LEVELS)}")
+            for sk in ("min_signals_for_mild", "min_signals_for_severe"):
+                if sk in fb and fb[sk] not in ALLOWED_SIGNAL_COUNTS:
+                    violations.append(f"forward_bond.{sk}={fb[sk]} 不在标准网格 {sorted(ALLOWED_SIGNAL_COUNTS)}")
+            for ck in ("mild_cap", "severe_cap"):
+                if ck in fb and not _approx_in(fb[ck], ALLOWED_CAPS):
+                    violations.append(f"forward_bond.{ck}={fb[ck]} 不在标准网格 {sorted(ALLOWED_CAPS)}")
+            if "max_momentum_score" in fb and fb["max_momentum_score"] is not None:
+                if fb["max_momentum_score"] not in ALLOWED_MAX_MOMENTUM_SCORES:
+                    violations.append(
+                        f"forward_bond.max_momentum_score={fb['max_momentum_score']} 不在标准网格 {sorted(ALLOWED_MAX_MOMENTUM_SCORES)}"
+                    )
+            if not any(bool(fb.get(ch)) for ch in ("use_dgs2", "use_real_rate", "use_breakeven", "use_credit_spread")):
+                violations.append("forward_bond 已启用但未勾选任何前瞻债市通道 (use_dgs2/use_real_rate/use_breakeven/use_credit_spread)")
 
         # 最低样本交易笔数
         if diag.total_trades < self._cfg.min_total_trades:
