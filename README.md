@@ -13,6 +13,7 @@ strategy.generate_signals(market, portfolio, dp) → list[Signal]
 | 能力 | CLI | 说明 |
 |------|-----|------|
 | **策略回测** | `backtest run` | 基于 ThetaData 历史数据的期权策略验证，含 Greeks 归因与交互式报告 |
+| **策略自主进化 (RSI)** | `rsi studio` / `rsi ...` | 人类主导的闭环策略研发引擎：大脑提案、深度体检、4道防过拟合门禁、错题本与 Lockbox 保险柜 |
 | **策略实盘** | `optrade strategy run` | V2 策略自动化 Paper Trading，两阶段执行 |
 | **实时仪表盘** | `optrade dashboard` | Plotly 可视化面板，IBKR 账户数据 |
 | **飞书通知** | `optrade notify` | 持仓报告 / 策略执行结果推送 |
@@ -129,6 +130,8 @@ uv run backtest run -n "TEST" -s 2025-12-01 -e 2026-02-01 -S GOOG -B SPY
 | LEAPS CashSweep | `leaps_v2_cash_sweep` | LEAPS V2 + 闲置现金自动买入货币基金 |
 | LEAPS Only | `momentum_leaps_only` | 纯 LEAPS，不持有股票 |
 | LEAPS Only CashSweep | `leaps_cash_sweep` | 纯 LEAPS + CashSweep |
+| LEAPS SmartRisk | `leaps_smartrisk` | 动量 + 波动率目标 + VIX 期限恐慌熔断 + SMA200 慢熊限幅 (3-Tier 风控基准) |
+| LEAPS Macro SmartRisk | `leaps_macro_smartrisk` | 在 `leaps_smartrisk` 上叠加可插拔 Tier 4（宏观流动性/估值分位/ERP/不对称风控执行），默认全关与基准 100% 等价 |
 | Short Put (接股) | `short_put_with_assignment` | 卖 Put，ITM 行权接股票 |
 | Short Put (平仓) | `short_put_without_assignment` | 卖 Put，ITM 到期前平仓 |
 | Bull Put Spread | `bull_put_spread` | 牛市看跌价差 |
@@ -226,6 +229,69 @@ HTTPS_PROXY=http://127.0.0.1:7897
 
 ---
 
+## RSI 策略自主进化与交互驾驶舱 (`rsi`)
+
+面向个人量化研究者的**“人机协同、严格防过拟合”策略迭代引擎**（详细设计见 [docs/development/rsi_evolution.md](docs/development/rsi_evolution.md)）：
+
+```
+大脑提案 (HypothesisGenerator) ──► 人类在网页勾选拍板 (rsi studio)
+       ▲                                       │
+       │                                       ▼
+错题本蒸馏 (playbook.md) ◄── 四关防作弊门禁 (Gate 1~3) ◄── 体检对比 (2016~2024 研发期)
+                                               │ (仅连过前三关)
+                                               ▼
+                                  🔒 封存保险柜 Lockbox (2025-01-01 起，终身限开 1 次)
+                                               │
+                                               ▼
+                                  人类审批是否进入影子盘观察（绝不自动改实盘配置）
+```
+
+### 数据准备（可选，增量更新）
+
+```bash
+# 1. 下载蛋卷基金 NDX / SP500 历史 PE-TTM 并生成零未来泄露 PIT 估值与 ERP 表
+uv run python scripts/download_danjuan_valuation.py
+
+# 2. 下载宏观流动性代理指标 (^TNX / ^IRX / HYG / TLT / ^VIX / ^VIX3M)
+uv run python scripts/download_macro_liquidity.py
+
+# 3. 免登录拉取雪球 QQQ 公开每日异动归因（融合 2016~2026 已核验市场催化主线）
+uv run python scripts/download_xueqiu_attribution.py
+```
+
+### 常用命令
+
+```bash
+# 启动本机免部署交互网页驾驶舱（推荐，自动打开 http://127.0.0.1:8765）
+uv run rsi studio
+
+# 初始化基准策略 leaps_smartrisk 体检与错题本
+uv run rsi init-baseline
+
+# 让大脑基于错题本和体检痛点生成新一轮待审提案
+uv run rsi propose --count 4
+
+# 运行人工勾选的候选提案（研发期回测 + 深度体检 + Gate 1~3）
+uv run rsi run-selected --ids r02_p0_fast_derisk r02_p01_asym_anti_whipsaw
+
+# 仅对连过 Gate 1~3 的优胜策略开启终身唯一一次 Lockbox (2025-01-01~至今) 盲测
+uv run rsi lockbox-verify <candidate_id>
+
+# 手动向错题本追加投资经验 / 生成纯离线单文件 HTML 快照
+uv run rsi playbook-add --title "教训标题" --body "经验内容"
+uv run rsi render-html          # 输出 data/rsi/rsi_studio.html（零外链，双击可读）
+uv run rsi refresh-charts       # 为历史实验无损补齐最新曲线与市场归因
+```
+
+**交互驾驶舱 5 大核心面板**：
+1. **🧠 大脑提案与人工拍板**：勾选/跳过大脑提案、查看引用的错题本条文、支持人工自定义参数提交；
+2. **🩺 策略深度体检单**：线性/对数收益曲线、水下回撤图、每日杠杆暴露 + Tier 4 触发带、LEAPS 差异订单时序图、QQQ 真实市场涨跌归因（宏观/地缘/产业催化 + 量化辅助拆解）及宏观环境中文解释字典；
+3. **🛡️ Gatekeeper 四关防作弊矩阵**：Gate 1 禁魔数与言行一致 → Gate 2 滚动年度模拟考 → Gate 3 ±15% 参数高原 + SPY 跨标的 → Gate 4 Lockbox 保险柜；
+4. **📚 错题本与经验溯源**：完整展示 `data/rsi/playbook.md` 并支持随时在线追加人工直觉；
+5. **🔒 封存金库 Lockbox 与上线审批台**：不可篡改开锁审计日志、近两年分歧波段归因、三档严谨推荐结论与人类上线审批记录。
+
+---
+
 # Part 2 — 如何开发
 
 ## 交易员工作流
@@ -252,7 +318,8 @@ uv run optrade dashboard -a paper --push
 | 想做什么 | 去哪里 |
 |----------|--------|
 | 写新策略 | `src/strategy/versions/` 继承 `Strategy`，注册到 `registry.py` |
-| 加信号计算器 | `src/strategy/signals/` 实现 `SignalComputer` 协议 |
+| 加信号计算器 / 宏观估值调节器 | `src/strategy/signals/` 实现 `SignalComputer` 或 `ExposureModulator` 协议 |
+| 扩展 RSI 进化/门禁/可视化 | `src/rsi/`（详见 [docs/development/rsi_evolution.md](docs/development/rsi_evolution.md)） |
 | 加风控规则 | `src/strategy/risk_guards/` 实现 `RiskGuard` 协议 |
 | 改回测引擎 | `src/backtest/engine/` |
 | 改实盘下单 | `src/business/trading/` |
@@ -264,6 +331,8 @@ uv run optrade dashboard -a paper --push
 ```bash
 uv run pytest tests/engine/ -v         # 引擎层
 uv run pytest tests/backtest/ -v       # 回测模块
+uv run pytest tests/strategy/ -v       # 策略与宏观调节器
+uv run pytest tests/rsi/ -v            # RSI 自主进化与防过拟合门禁
 uv run pytest tests/business/ -v       # 业务层
 
 # 单个测试
@@ -340,6 +409,7 @@ uv run mypy src
 | **计算引擎** `engine/` | BS 定价、Greeks、策略指标（TGR/ROC/胜率） | 不做交易决策、不访问数据源 |
 | **策略框架** `strategy/` | 策略协议、策略实现、信号计算器、风控链 | 不做撮合、不下单、不访问券商 |
 | **回测引擎** `backtest/` | 历史模拟撮合、仓位/账户/归因、报告 | 不包含策略实现 |
+| **策略进化** `rsi/` | 提案生成、诊断评估、4道防过拟合门禁、实验记忆/错题本、本机 HTML 驾驶舱 | 不直接修改实盘配置、研发期严禁访问 Lockbox |
 | **实盘执行** `business/` | IBKR 连接、订单构建/提交、通知推送 | 不包含策略实现 |
 
 关键设计：**策略框架是独立模块**，不属于回测也不属于实盘。回测引擎和实盘执行器都「调用」策略，而非「包含」策略。
@@ -408,7 +478,8 @@ src/
 │   ├── registry.py               #   StrategyRegistry — 策略名 → 工厂函数
 │   ├── signals/                  #   可复用信号计算器
 │   │   ├── sma.py                #     SmaComputer (均线择时)
-│   │   └── momentum.py           #     MomentumVolTargetComputer (动量+波动率目标)
+│   │   ├── momentum.py           #     MomentumVolTargetComputer (动量+波动率目标)
+│   │   └── macro_valuation.py    #     ExposureModulator (流动性/估值分位/ERP 调节器)
 │   ├── risk_guards/              #   风控中间件实现
 │   │   └── account_risk.py       #     AccountRiskGuard (保证金/现金/持仓数限制)
 │   └── versions/                 #   策略实现
@@ -416,9 +487,21 @@ src/
 │       ├── sma_leaps.py          #     SMA 择时 + LEAPS
 │       ├── momentum_mixed.py     #     动量 + Stock/LEAPS 混合
 │       ├── momentum_mixed_v2.py  #     动量 V2 + CashSweep
+│       ├── leaps_smartrisk.py    #     LEAPS 3-Tier 风控基准
+│       ├── leaps_macro_smartrisk.py #  Tier 4 宏观/估值 + 不对称执行风控扩展
 │       ├── short_options.py      #     卖方策略 (桥接旧 Pipeline)
 │       ├── spread.py             #     Bull Put Spread
 │       └── leaps_variants.py     #     LEAPS A/B 测试变体
+│
+├── rsi/                          # RSI 策略自主进化引擎 — 人机协同迭代 + 防过拟合门禁
+│   ├── models.py                 #   HypothesisSpec, DiagnosticReport, GateReport, 离散参数白名单
+│   ├── memory.py                 #   DuckDB 实验台账/审计日志 + playbook.md 错题本管理
+│   ├── evaluator.py              #   研发期对比体检 + Lockbox 硬隔离守卫 + 曲线/市场归因
+│   ├── gatekeeper.py             #   4 道防作弊门禁 (静态/Walk-Forward/高原+SPY/Lockbox)
+│   ├── generator.py              #   诊断驱动/LLM 提案大脑 + 错题本蒸馏 + 编排器
+│   ├── dashboard_html.py         #   纯离线单文件交互式 HTML 驾驶舱生成器
+│   ├── studio.py                 #   本机免部署交互 HTTP 服务 (127.0.0.1:8765)
+│   └── cli.py                    #   rsi CLI 入口
 │
 ├── engine/                       # 计算引擎 — 纯函数，无 I/O
 │   ├── pricing/                  #   期权策略定价 (ShortPut, CoveredCall, Strangle, ...)
@@ -560,7 +643,9 @@ Daily PnL ≈ Delta × ΔS + ½ × Gamma × (ΔS)² + Theta × Δt + Vega × ΔI
 | 场景 | 数据 | 来源 |
 |------|------|------|
 | 回测 | Stock EOD, Option EOD + Greeks | ThetaData |
-| 回测 | VIX / TNX | yfinance |
+| 回测 | VIX / VIX3M / TNX / IRX / HYG / TLT | Yahoo Finance (`yfinance`) / FRED |
+| 回测 / RSI | 纳指 100 (`NDX`) / 标普 500 (`SP500`) 历史 PE-TTM 与 PIT ERP | 蛋卷基金公开接口 (`danjuan_valuation_downloader.py`) |
+| 回测 / RSI | QQQ 每日异动归因与 2016~2026 已核验市场催化事件 | 雪球公开接口 + 历史事件库 (`xueqiu_attribution_downloader.py`) |
 | 实盘 | 美股交易 + 期权 Greeks + 账户持仓 | IBKR TWS |
 | 实盘 | 基本面、宏观 (VIX/TNX) | Yahoo Finance |
 

@@ -42,6 +42,7 @@ from src.data.models import (
     OptionQuote,
     StockQuote,
     StockVolatility,
+    ValuationData,
 )
 from src.data.models.option import Greeks, OptionContract, OptionType
 from src.data.models.stock import KlineType
@@ -116,6 +117,7 @@ class DuckDBProvider(DataProvider):
         self._kline_series_cache: dict[str, list[tuple]] = {}  # symbol -> [(date, open, high, low, close, volume), ...]
         self._kline_dict_cache: dict[str, dict[date, tuple]] = {}  # symbol -> {date: row}
         self._macro_series_cache: dict[str, list[tuple]] = {}  # indicator -> [(date, open, high, low, close), ...]
+        self._valuation_series_cache: dict[str, list[ValuationData]] = {}  # index_code -> sorted ValuationData list
         self._stock_volatility_cache: dict[tuple[str, date], StockVolatility | None] = {}  # (symbol, date) -> result
         self._stock_beta_cache: dict[tuple[str, date | None], float | None] = {}  # (symbol, as_of_date) -> beta
         self._fundamental_cache: dict[tuple[str, date], Fundamental | None] = {}  # (symbol, as_of_date) -> Fundamental
@@ -177,6 +179,7 @@ class DuckDBProvider(DataProvider):
         self._kline_series_cache.clear()
         self._kline_dict_cache.clear()
         self._macro_series_cache.clear()
+        self._valuation_series_cache.clear()
         self._stock_volatility_cache.clear()
         self._macro_blackout_cache.clear()
         self._blackout_prefetched = False
@@ -1021,6 +1024,120 @@ class DuckDBProvider(DataProvider):
         except Exception as e:
             logger.error(f"Failed to get available macro indicators: {e}")
             return []
+
+    def _load_full_valuation_series(self, index_code: str) -> list[ValuationData]:
+        """一次性加载某指数的全量 Point-in-Time 估值序列到内存缓存"""
+        parquet_path = self._data_dir / "valuation_daily.parquet"
+        if not parquet_path.exists():
+            return []
+
+        try:
+            conn = self._get_conn()
+            cols_info = conn.execute(
+                f"DESCRIBE SELECT * FROM read_parquet('{parquet_path}')"
+            ).fetchall()
+            available_cols = {row[0] for row in cols_info}
+
+            select_cols = [
+                "index_code", "date", "pe_ttm", "earnings_yield",
+                "pb", "roe", "pe_pct_3y", "pe_pct_5y",
+                "tnx_yield", "dfii10_yield", "erp", "erp_real",
+                "erp_pct_3y", "erp_pct_5y", "anchor_obs_date", "is_observed",
+            ]
+            sql_exprs = [c if c in available_cols else f"NULL AS {c}" for c in select_cols]
+            rows = conn.execute(
+                f"""
+                SELECT {', '.join(sql_exprs)}
+                FROM read_parquet('{parquet_path}')
+                WHERE index_code = ?
+                ORDER BY date ASC
+                """,
+                [index_code],
+            ).fetchall()
+
+            def _opt_float(val: Any) -> float | None:
+                if val is None:
+                    return None
+                f = float(val)
+                return None if np.isnan(f) else f
+
+            def _to_date(val: Any) -> date | None:
+                if val is None:
+                    return None
+                if isinstance(val, datetime):
+                    return val.date()
+                if isinstance(val, str):
+                    return date.fromisoformat(val)
+                return val
+
+            items: list[ValuationData] = []
+            for r in rows:
+                dt = _to_date(r[1])
+                if dt is None or r[2] is None:
+                    continue
+                items.append(
+                    ValuationData(
+                        index_code=str(r[0]),
+                        date=dt,
+                        pe_ttm=float(r[2]),
+                        earnings_yield=float(r[3]) if r[3] is not None else (1.0 / float(r[2])),
+                        pb=_opt_float(r[4]),
+                        roe=_opt_float(r[5]),
+                        pe_pct_3y=_opt_float(r[6]),
+                        pe_pct_5y=_opt_float(r[7]),
+                        tnx_yield=_opt_float(r[8]),
+                        dfii10_yield=_opt_float(r[9]),
+                        erp=_opt_float(r[10]),
+                        erp_real=_opt_float(r[11]),
+                        erp_pct_3y=_opt_float(r[12]),
+                        erp_pct_5y=_opt_float(r[13]),
+                        anchor_obs_date=_to_date(r[14]),
+                        is_observed=bool(r[15]) if r[15] is not None else False,
+                    )
+                )
+            return items
+        except Exception as e:
+            logger.error(f"Failed to load valuation series for {index_code}: {e}")
+            return []
+
+    def get_valuation_data(
+        self,
+        index_code: str,
+        start_date: date,
+        end_date: date,
+    ) -> list[ValuationData]:
+        """获取指数 Point-in-Time 估值历史序列（严格限制 <= as_of_date）。"""
+        code = index_code.upper()
+        if code not in self._valuation_series_cache:
+            self._valuation_series_cache[code] = self._load_full_valuation_series(code)
+
+        series = self._valuation_series_cache[code]
+        if not series:
+            return []
+
+        effective_end = min(end_date, self._as_of_date)
+        return [item for item in series if start_date <= item.date <= effective_end]
+
+    def get_latest_valuation(
+        self,
+        index_code: str,
+        as_of: date | None = None,
+    ) -> ValuationData | None:
+        """获取截至 as_of（且绝不超过 self._as_of_date）的最新一条估值记录。"""
+        import bisect
+
+        code = index_code.upper()
+        if code not in self._valuation_series_cache:
+            self._valuation_series_cache[code] = self._load_full_valuation_series(code)
+
+        series = self._valuation_series_cache[code]
+        if not series:
+            return None
+
+        cutoff = min(as_of, self._as_of_date) if as_of is not None else self._as_of_date
+        dates = [item.date for item in series]
+        idx = bisect.bisect_right(dates, cutoff) - 1
+        return series[idx] if idx >= 0 else None
 
     # ========== Backtest-Specific Methods ==========
 

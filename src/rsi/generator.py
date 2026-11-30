@@ -1,0 +1,798 @@
+"""RSI 角色 1（出主意的大脑）与角色 4（错题本蒸馏管理员）实现。
+
+支持双模式驱动（与设计文档决策 3 完全一致）：
+1. Agent 交互模式（默认零 API Key）：导出含《错题本》、体检单、白名单网格的结构化 Context / Prompt，
+   接收外部 Agent 或研究员提交的 JSON 候选列表并校验解析；
+2. 自动运行模式：
+   - 可插拔 `OpenAICompatibleBrainAdapter`（通过环境变量接 Gemini/OpenAI/Claude 兼容接口）；
+   - 内置离线 `DiagnosticGuidedBrainAdapter`（根据体检单中 `worst_macro_regimes` 痛点与历史去重，
+     自动提出符合标准网格的经济学候选假设，便于离线测试与零成本启动）。
+
+并包含 `PlaybookCurator`（每轮实验后自动对比成败案例，提炼规律写入 `data/rsi/playbook.md`）
+以及 `EvolutionOrchestrator`（串联 4 个角色跑完一轮研发期进化，严守不碰保险柜与实盘配置）。
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import os
+import urllib.request
+from dataclasses import dataclass, field
+from datetime import date
+from typing import Any, Protocol, runtime_checkable
+
+from src.rsi.evaluator import DiagnosticEvaluator
+from src.rsi.gatekeeper import AntiOverfitGatekeeper
+from src.rsi.memory import ExperimentMemory
+from src.rsi.models import (
+    ALLOWED_CAPS,
+    ALLOWED_ERP_FLOORS,
+    ALLOWED_HIGH_PERCENTILES,
+    ALLOWED_LOOKBACK_DAYS,
+    ALLOWED_LOW_PERCENTILES,
+    ALLOWED_PCT_WINDOWS,
+    ALLOWED_RATE_BPS,
+    ALLOWED_RATE_LEVELS,
+    ALLOWED_SMA_DAYS,
+    DiagnosticReport,
+    EVOLUTION_END_DATE,
+    EVOLUTION_START_DATE,
+    GateReport,
+    HypothesisSpec,
+)
+
+logger = logging.getLogger(__name__)
+
+
+# ============================================================
+# 1. 可插拔大脑适配器协议
+# ============================================================
+
+
+@runtime_checkable
+class BrainAdapter(Protocol):
+    """大脑适配器接口：支持 LLM API、Agent 交互或诊断驱动启发式。"""
+
+    def propose_candidates(
+        self,
+        prompt: str,
+        context: dict[str, Any],
+        max_candidates: int = 3,
+    ) -> list[dict[str, Any]]: ...
+
+    def reflect_round(
+        self,
+        prompt: str,
+        round_payload: dict[str, Any],
+    ) -> str: ...
+
+
+class OpenAICompatibleBrainAdapter:
+    """标准 OpenAI 兼容协议 LLM 客户端（零额外依赖，支持 Gemini/OpenAI/DeepSeek 等）。"""
+
+    def __init__(
+        self,
+        api_key: str | None = None,
+        base_url: str | None = None,
+        model: str | None = None,
+        timeout: float = 60.0,
+    ) -> None:
+        self._api_key = api_key or os.environ.get("RSI_LLM_API_KEY", "")
+        self._base_url = (base_url or os.environ.get("RSI_LLM_BASE_URL", "https://api.openai.com/v1")).rstrip("/")
+        self._model = model or os.environ.get("RSI_LLM_MODEL", "gpt-4o-mini")
+        self._timeout = timeout
+
+    def _chat(self, system_prompt: str, user_prompt: str, json_mode: bool = False) -> str:
+        if not self._api_key:
+            raise RuntimeError("Missing RSI_LLM_API_KEY for OpenAICompatibleBrainAdapter")
+
+        body: dict[str, Any] = {
+            "model": self._model,
+            "temperature": 0.3,
+            "messages": [
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": user_prompt},
+            ],
+        }
+        if json_mode:
+            body["response_format"] = {"type": "json_object"}
+
+        req = urllib.request.Request(
+            f"{self._base_url}/chat/completions",
+            data=json.dumps(body).encode("utf-8"),
+            headers={
+                "Content-Type": "application/json",
+                "Authorization": f"Bearer {self._api_key}",
+            },
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=self._timeout) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        return str(data["choices"][0]["message"]["content"])
+
+    def propose_candidates(
+        self,
+        prompt: str,
+        context: dict[str, Any],
+        max_candidates: int = 3,
+    ) -> list[dict[str, Any]]:
+        raw = self._chat(
+            system_prompt=(
+                "你是资深量化投资研究员，负责提出结构化、抗过拟合、符合标准离散参数网格的策略改进假设。"
+                "必须严格返回 JSON 对象: {\"candidates\": [...]}。"
+            ),
+            user_prompt=prompt,
+            json_mode=True,
+        )
+        parsed = json.loads(raw)
+        items = parsed.get("candidates", parsed if isinstance(parsed, list) else [])
+        return list(items)[:max_candidates]
+
+    def reflect_round(self, prompt: str, round_payload: dict[str, Any]) -> str:
+        return self._chat(
+            system_prompt="你是量化研究错题本管理员，请用简洁大白话总结本轮成败规律与下轮建议（Markdown 列表）。",
+            user_prompt=prompt,
+            json_mode=False,
+        )
+
+
+class DiagnosticGuidedBrainAdapter:
+    """离线诊断驱动大脑：读取体检单中的痛点 Regime 与已试验指纹，自动提出网格合规假设。"""
+
+    # 按金融逻辑整理的精选标准假设种子库（均严格落在白名单网格内，<=2 个调节器）
+    SEED_LIBRARY: list[dict[str, Any]] = [
+        {
+            "slug": "liq_dual_60d_cap15",
+            "title": "宏观双利率紧缩刹车（60日窗口）",
+            "hypothesis": "政策利率代理与10Y美债60日同步急升且TNX处于高位趋势上方时，压降高倍杠杆至1.5x/2.0x以提升风险收益比",
+            "expected_effect": "improve_calmar",
+            "strategy_kwargs": {
+                "liquidity": {
+                    "enabled": True,
+                    "lookback_days": 60,
+                    "tnx_sma_days": 50,
+                    "tnx_hike_bps": 0.60,
+                    "tnx_min_level": 3.0,
+                    "policy_hike_bps": 0.50,
+                    "mild_cap": 2.0,
+                    "severe_cap": 1.5,
+                }
+            },
+            "tags": {"TIGHTENING", "liquidity"},
+        },
+        {
+            "slug": "val_pe90_mild_cap20",
+            "title": "估值极端泡沫温和限幅（PE>=90% 封顶 2.0x）",
+            "hypothesis": "仅在纳指5年滚动PE进入90%/95%极度昂贵区时适度封顶杠杆（2.0x/1.5x），控制回撤同时尽量保留牛市跟涨率",
+            "expected_effect": "improve_sharpe",
+            "strategy_kwargs": {
+                "valuation": {
+                    "enabled": True,
+                    "pct_window": "5y",
+                    "high_pct": 0.90,
+                    "extreme_high_pct": 0.95,
+                    "high_cap": 2.0,
+                    "extreme_high_cap": 1.5,
+                }
+            },
+            "tags": {"HIGH", "EXTREME_HIGH", "valuation"},
+        },
+        {
+            "slug": "liq_plus_erp_resonance",
+            "title": "紧缩×低ERP共振防线（流动性 + 股权风险溢价）",
+            "hypothesis": "针对TIGHTENING_HIGH_COMPRESSED痛点：叠加双利率紧缩与极度压缩ERP（<=10%分位且TNX>=3.5%）双重刹车，避免在利率平稳牛市误伤收益",
+            "expected_effect": "improve_sharpe",
+            "strategy_kwargs": {
+                "liquidity": {
+                    "enabled": True,
+                    "lookback_days": 60,
+                    "tnx_sma_days": 50,
+                    "tnx_hike_bps": 0.60,
+                    "tnx_min_level": 3.0,
+                    "policy_hike_bps": 0.50,
+                    "mild_cap": 2.0,
+                    "severe_cap": 1.5,
+                },
+                "erp": {
+                    "enabled": True,
+                    "pct_window": "5y",
+                    "compressed_pct": 0.15,
+                    "severe_compressed_pct": 0.10,
+                    "severe_erp_floor": -0.020,
+                    "require_rate_pressure": True,
+                    "tnx_sma_days": 50,
+                    "min_tnx_level": 3.5,
+                    "mild_cap": 2.0,
+                    "severe_cap": 1.5,
+                },
+            },
+            "tags": {"TIGHTENING", "COMPRESSED", "HIGH", "erp"},
+        },
+        {
+            "slug": "erp_strict_rate_35",
+            "title": "高利率门槛ERP共振（TNX>=3.5% + ERP<=10%）",
+            "hypothesis": "提高ERP触发的利率底线至3.5%并将严苛分位收紧至10%，只在真正的高利率杀估值期限制杠杆，兼顾高夏普与牛市收益留存",
+            "expected_effect": "improve_sharpe",
+            "strategy_kwargs": {
+                "erp": {
+                    "enabled": True,
+                    "pct_window": "5y",
+                    "compressed_pct": 0.15,
+                    "severe_compressed_pct": 0.10,
+                    "severe_erp_floor": -0.020,
+                    "require_rate_pressure": True,
+                    "tnx_sma_days": 50,
+                    "min_tnx_level": 3.5,
+                    "mild_cap": 2.0,
+                    "severe_cap": 1.5,
+                }
+            },
+            "tags": {"COMPRESSED", "erp"},
+        },
+        {
+            "slug": "liq_credit_confirm_60d",
+            "title": "流动性紧缩+高收益债信用确认（HYG/TLT）",
+            "hypothesis": "要求信用利差代理HYG/TLT同步跌破50日均线才触发流动性刹车，过滤无信用压力的良性加息牛市",
+            "expected_effect": "improve_calmar",
+            "strategy_kwargs": {
+                "liquidity": {
+                    "enabled": True,
+                    "lookback_days": 60,
+                    "tnx_sma_days": 50,
+                    "tnx_hike_bps": 0.60,
+                    "tnx_min_level": 3.0,
+                    "policy_hike_bps": 0.50,
+                    "use_credit_confirmation": True,
+                    "credit_sma_days": 50,
+                    "mild_cap": 2.0,
+                    "severe_cap": 1.5,
+                }
+            },
+            "tags": {"TIGHTENING", "liquidity"},
+        },
+        {
+            "slug": "liq_plus_val95_guard",
+            "title": "双利率紧缩 + 估值极端95%泡沫护栏",
+            "hypothesis": "以双利率紧缩为主刹车，叠加PE>=95%极度泡沫温和封顶2.0x，降低极值回撤而不拖累常态牛市",
+            "expected_effect": "reduce_drawdown",
+            "strategy_kwargs": {
+                "liquidity": {
+                    "enabled": True,
+                    "lookback_days": 60,
+                    "tnx_sma_days": 50,
+                    "tnx_hike_bps": 0.60,
+                    "tnx_min_level": 3.0,
+                    "policy_hike_bps": 0.50,
+                    "mild_cap": 2.0,
+                    "severe_cap": 1.5,
+                },
+                "valuation": {
+                    "enabled": True,
+                    "pct_window": "5y",
+                    "high_pct": 0.90,
+                    "extreme_high_pct": 0.95,
+                    "high_cap": 2.5,
+                    "extreme_high_cap": 2.0,
+                },
+            },
+            "tags": {"TIGHTENING", "EXTREME_HIGH", "valuation"},
+        },
+        {
+            "slug": "p0_fast_derisk",
+            "title": "P0：不对称冷却期（减仓免冷却，慢加仓/快减仓）",
+            "hypothesis": "消除加仓与减仓共用5日冷却期的对称性缺陷：保留加仓5日冷却，但目标杠杆显著下降时跳过冷却期立即减仓，防止刚加仓即遇突发破位被锁死数日",
+            "expected_effect": "improve_calmar",
+            "strategy_kwargs": {
+                "execution_guard": {
+                    "enabled": True,
+                    "fast_derisk_bypass_cooldown": True,
+                    "rebalance_up_threshold": 0.25,
+                    "rebalance_down_threshold": 0.25,
+                    "add_cooldown_days": 5,
+                }
+            },
+            "tags": {"TIGHTENING", "execution_guard"},
+        },
+        {
+            "slug": "p01_asym_anti_whipsaw",
+            "title": "P0+P1：慢加仓防锯齿（加仓门槛0.50x/冷却10天 + 减仓免冷却）",
+            "hypothesis": "在低VIX箱体震荡期提高加仓门槛至0.50x并拉长加仓冷却至10交易日，大幅减少LEAPS追高杀跌换手损耗；同时风险降仓保持0.25x灵敏阈值且免冷却",
+            "expected_effect": "improve_sharpe",
+            "strategy_kwargs": {
+                "execution_guard": {
+                    "enabled": True,
+                    "fast_derisk_bypass_cooldown": True,
+                    "rebalance_up_threshold": 0.50,
+                    "rebalance_down_threshold": 0.25,
+                    "add_cooldown_days": 10,
+                }
+            },
+            "tags": {"TIGHTENING", "HIGH", "execution_guard"},
+        },
+        {
+            "slug": "p2_cond_liq_trend_crack",
+            "title": "P2：条件化双利率刹车（仅在趋势现裂痕 score<=6 时限杠杆）",
+            "hypothesis": "修正纯利率刹车在强增长涨债牛市中的逆势踏空：当动量满分(score=7)时暂不封顶，一旦趋势出现裂痕(score<=6)且处于双利率紧缩环境则立刻压降杠杆至1.5x/2.0x",
+            "expected_effect": "improve_calmar",
+            "strategy_kwargs": {
+                "liquidity": {
+                    "enabled": True,
+                    "lookback_days": 60,
+                    "tnx_sma_days": 50,
+                    "tnx_hike_bps": 0.60,
+                    "tnx_min_level": 3.0,
+                    "policy_hike_bps": 0.50,
+                    "mild_cap": 2.0,
+                    "severe_cap": 1.5,
+                    "max_momentum_score": 6,
+                }
+            },
+            "tags": {"TIGHTENING", "COMPRESSED", "liquidity"},
+        },
+        {
+            "slug": "p012_asym_plus_cond_liq",
+            "title": "P0+P1+P2 联合体：不对称防锯齿执行 + 条件化双利率刹车",
+            "hypothesis": "执行层用慢加仓(0.50x/10d)防低VIX震荡磨损+快减仓免冷却防突发冲击，宏观层用条件化双利率紧缩(score<=6才介入)防流动性杀估值，两层互补不冲突",
+            "expected_effect": "improve_calmar",
+            "strategy_kwargs": {
+                "execution_guard": {
+                    "enabled": True,
+                    "fast_derisk_bypass_cooldown": True,
+                    "rebalance_up_threshold": 0.50,
+                    "rebalance_down_threshold": 0.25,
+                    "add_cooldown_days": 10,
+                },
+                "liquidity": {
+                    "enabled": True,
+                    "lookback_days": 60,
+                    "tnx_sma_days": 50,
+                    "tnx_hike_bps": 0.60,
+                    "tnx_min_level": 3.0,
+                    "policy_hike_bps": 0.50,
+                    "mild_cap": 2.0,
+                    "severe_cap": 1.5,
+                    "max_momentum_score": 6,
+                },
+            },
+            "tags": {"TIGHTENING", "HIGH", "COMPRESSED", "execution_guard", "liquidity"},
+        },
+    ]
+
+    def propose_candidates(
+        self,
+        prompt: str,
+        context: dict[str, Any],
+        max_candidates: int = 3,
+    ) -> list[dict[str, Any]]:
+        tried_fingerprints: set[str] = set(context.get("tried_fingerprints") or [])
+        round_num = int(context.get("round_num", 1))
+        parent_id = str(context.get("parent_id", "leaps_smartrisk"))
+
+        # 提取体检单最痛环境关键词，用于优先排序匹配痛点的假设
+        pain_tokens: set[str] = set()
+        for item in context.get("worst_macro_regimes") or []:
+            regime = str(item.get("regime", ""))
+            for tok in ("TIGHTENING", "HIGH", "EXTREME_HIGH", "COMPRESSED"):
+                if tok in regime:
+                    pain_tokens.add(tok)
+
+        scored: list[tuple[int, int, dict[str, Any]]] = []
+        for idx, seed in enumerate(self.SEED_LIBRARY):
+            fp = canonical_kwargs_fingerprint(seed["strategy_kwargs"])
+            if fp in tried_fingerprints:
+                continue
+            overlap = len(seed["tags"] & pain_tokens)
+            scored.append((-overlap, idx, seed))
+
+        scored.sort(key=lambda x: (x[0], x[1]))
+
+        # 提取当前《错题本》与最痛环境作为显式参考溯源（透明展示给人类）
+        playbook_headings: list[str] = list(context.get("playbook_headings") or [])
+        worst_regimes = context.get("worst_macro_regimes") or []
+        top_pain_label = (
+            f"体检最大痛点: {worst_regimes[0]['regime']} "
+            f"(胜率 {worst_regimes[0]['win_rate']:.1%}, 日均 {worst_regimes[0]['avg_daily_pnl']:,.0f})"
+            if worst_regimes
+            else None
+        )
+
+        proposals: list[dict[str, Any]] = []
+        for _, _, seed in scored[:max_candidates]:
+            refs: list[str] = []
+            for h in playbook_headings:
+                if ("利率" in h or "leaps_vixterm" in h) and ("liquidity" in seed["strategy_kwargs"] or "erp" in seed["strategy_kwargs"]):
+                    refs.append(h)
+                elif ("估值" in h or "牛市" in h) and ("valuation" in seed["strategy_kwargs"] or "erp" in seed["strategy_kwargs"]):
+                    refs.append(h)
+                elif h.startswith("Round "):
+                    refs.append(h)
+            if top_pain_label and (seed["tags"] & pain_tokens):
+                refs.append(top_pain_label)
+            if not refs and playbook_headings:
+                refs = playbook_headings[:2]
+
+            proposals.append(
+                {
+                    "candidate_id": f"r{round_num:02d}_{seed['slug']}",
+                    "parent_id": parent_id,
+                    "round_num": round_num,
+                    "title": seed["title"],
+                    "hypothesis": seed["hypothesis"],
+                    "expected_effect": seed["expected_effect"],
+                    "strategy_version": "leaps_macro_smartrisk",
+                    "strategy_kwargs": seed["strategy_kwargs"],
+                    "referenced_lessons": refs,
+                }
+            )
+        return proposals
+
+    def reflect_round(self, prompt: str, round_payload: dict[str, Any]) -> str:
+        return PlaybookCurator.format_deterministic_reflection(round_payload)
+
+
+def canonical_kwargs_fingerprint(strategy_kwargs: dict[str, Any]) -> str:
+    """生成规范化的参数指纹，用于过滤重复试验。"""
+    return json.dumps(strategy_kwargs, sort_keys=True, separators=(",", ":"))
+
+
+# ============================================================
+# 2. HypothesisGenerator (角色 1: 出主意的大脑)
+# ============================================================
+
+
+class HypothesisGenerator:
+    """假设生成器：组装《错题本》+ 体检梯度 + 标准参数白名单，驱动大脑产出结构化候选。"""
+
+    def __init__(
+        self,
+        memory: ExperimentMemory,
+        adapter: BrainAdapter | None = None,
+    ) -> None:
+        self._memory = memory
+        self._adapter: BrainAdapter = adapter or DiagnosticGuidedBrainAdapter()
+
+    @staticmethod
+    def allowed_grid_schema() -> dict[str, Any]:
+        return {
+            "max_active_modulators": 2,
+            "lookback_days": sorted(ALLOWED_LOOKBACK_DAYS),
+            "sma_days": sorted(ALLOWED_SMA_DAYS),
+            "high_percentiles": sorted(ALLOWED_HIGH_PERCENTILES),
+            "low_percentiles": sorted(ALLOWED_LOW_PERCENTILES),
+            "pct_windows": sorted(ALLOWED_PCT_WINDOWS),
+            "caps": sorted(ALLOWED_CAPS),
+            "rate_bps": sorted(ALLOWED_RATE_BPS),
+            "rate_levels": sorted(ALLOWED_RATE_LEVELS),
+            "erp_floors": sorted(ALLOWED_ERP_FLOORS),
+        }
+
+    def build_proposal_context(
+        self,
+        round_num: int,
+        reference_diag: DiagnosticReport | None = None,
+        parent_id: str = "leaps_smartrisk",
+    ) -> dict[str, Any]:
+        """构造给大脑（或外部交互式 Agent）看的完整上下文。"""
+        recent = self._memory.list_experiments(limit=30)
+        pending = self._memory.list_proposals(status="PENDING")
+        tried_fps = [canonical_kwargs_fingerprint(r.strategy_kwargs) for r in recent] + [
+            canonical_kwargs_fingerprint(p["strategy_kwargs"]) for p in pending
+        ]
+        playbook_text = self._memory.read_playbook()
+        playbook_headings = [
+            line.lstrip("# ").strip()
+            for line in playbook_text.splitlines()
+            if line.startswith("### ")
+        ]
+
+        return {
+            "round_num": round_num,
+            "parent_id": parent_id,
+            "trial_count": self._memory.get_trial_count(),
+            "playbook": playbook_text,
+            "playbook_headings": playbook_headings,
+            "allowed_grid": self.allowed_grid_schema(),
+            "reference_summary": reference_diag.human_summary if reference_diag else "",
+            "worst_macro_regimes": reference_diag.worst_macro_regimes if reference_diag else [],
+            "recent_experiments": [
+                {
+                    "candidate_id": r.candidate_id,
+                    "status": r.status,
+                    "failed_gate": r.failed_gate,
+                    "cagr": round(r.cagr, 4),
+                    "max_dd": round(r.max_drawdown, 4),
+                    "sharpe": round(r.sharpe, 3),
+                    "calmar": round(r.calmar, 3),
+                    "title": r.title,
+                }
+                for r in recent[:10]
+            ],
+            "tried_fingerprints": tried_fps,
+        }
+
+    def build_proposal_prompt(self, context: dict[str, Any], max_candidates: int = 3) -> str:
+        """生成可直接交给大模型或 Agent 的结构化中文研究提示词。"""
+        return (
+            f"请作为量化策略研究大脑，为第 {context['round_num']} 轮进化提出最多 {max_candidates} 个候选改进假设。\n\n"
+            f"【一、必须遵守的防过拟合纪律与参数白名单】\n"
+            f"{json.dumps(context['allowed_grid'], ensure_ascii=False, indent=2)}\n"
+            f"- 严禁使用白名单之外的魔数参数；严禁同时启用超过 2 个调节器；严禁重复已试验过的参数组合。\n\n"
+            f"【二、当前基准/最优策略体检单】\n"
+            f"{context['reference_summary'] or '暂无参考体检单，请围绕 leaps_smartrisk 的流动性/估值痛点提出首个假设。'}\n\n"
+            f"【三、历史《错题本》与先验教训】\n"
+            f"{context['playbook']}\n\n"
+            f"【四、近期试验摘要】\n"
+            f"{json.dumps(context['recent_experiments'], ensure_ascii=False, indent=2)}\n\n"
+            f"请输出 JSON: {{\"candidates\": [{{\"candidate_id\", \"title\", \"hypothesis\", "
+            f"\"expected_effect\" (reduce_drawdown|improve_sharpe|improve_calmar|improve_cagr), "
+            f"\"strategy_kwargs\"}}]}}。"
+        )
+
+    @staticmethod
+    def parse_candidates(
+        raw_items: list[dict[str, Any]],
+        round_num: int,
+        default_parent_id: str = "leaps_smartrisk",
+    ) -> list[HypothesisSpec]:
+        """将原始 JSON 候选列表解析并规范化为 HypothesisSpec 列表。"""
+        specs: list[HypothesisSpec] = []
+        for idx, item in enumerate(raw_items):
+            merged = dict(item)
+            merged.setdefault("candidate_id", f"r{round_num:02d}_cand_{idx + 1}")
+            merged.setdefault("parent_id", default_parent_id)
+            merged["round_num"] = round_num
+            merged.setdefault("strategy_version", "leaps_macro_smartrisk")
+            specs.append(HypothesisSpec.from_dict(merged))
+        return specs
+
+    def propose(
+        self,
+        round_num: int,
+        reference_diag: DiagnosticReport | None = None,
+        parent_id: str = "leaps_smartrisk",
+        max_candidates: int = 3,
+    ) -> list[HypothesisSpec]:
+        """自动调用配置的 BrainAdapter 生成去重后的结构化候选假设。"""
+        context = self.build_proposal_context(
+            round_num=round_num,
+            reference_diag=reference_diag,
+            parent_id=parent_id,
+        )
+        prompt = self.build_proposal_prompt(context, max_candidates=max_candidates)
+        raw_items = self._adapter.propose_candidates(prompt, context, max_candidates=max_candidates)
+
+        tried = set(context["tried_fingerprints"])
+        specs: list[HypothesisSpec] = []
+        for spec in self.parse_candidates(raw_items, round_num=round_num, default_parent_id=parent_id):
+            fp = canonical_kwargs_fingerprint(spec.strategy_kwargs)
+            if fp in tried:
+                logger.info(f"Skipping duplicate proposal {spec.candidate_id}")
+                continue
+            tried.add(fp)
+            specs.append(spec)
+        return specs
+
+
+# ============================================================
+# 3. PlaybookCurator (角色 4: 错题本蒸馏管理员 / Meta-Reflection)
+# ============================================================
+
+
+class PlaybookCurator:
+    """每轮实验结束后对比成败案例，提炼规律并追加至 `data/rsi/playbook.md`。"""
+
+    def __init__(
+        self,
+        memory: ExperimentMemory,
+        adapter: BrainAdapter | None = None,
+    ) -> None:
+        self._memory = memory
+        self._adapter = adapter
+
+    @staticmethod
+    def format_deterministic_reflection(round_payload: dict[str, Any]) -> str:
+        """零 API Key 也能稳定产出的结构化中文反思总结。"""
+        passed = round_payload.get("passed", [])
+        failed = round_payload.get("failed", [])
+        lines: list[str] = []
+
+        if passed:
+            lines.append("**✅ 本轮通过三道研发门禁的有效模式：**")
+            for p in passed:
+                lines.append(
+                    f"- `{p['candidate_id']}` ({p['title']})：CAGR `{p['cagr']:.2%}` (`{p['cagr_delta']:+.2%}`)，"
+                    f"MaxDD `{p['max_dd']:.2%}` (`{p['max_dd_delta']:+.2%}`)，"
+                    f"Sharpe `{p['sharpe']:.2f}` (`{p['sharpe_delta']:+.2f}`)，"
+                    f"Calmar `{p['calmar']:.2f}` (`{p['calmar_delta']:+.2f}`)，"
+                    f"牛市跟涨率 `{p['bull_upside_retention']:.1%}`。"
+                )
+        else:
+            lines.append("**⚠️ 本轮无候选通过全部三道门禁**（防过拟合防线正常生效）。")
+
+        if failed:
+            lines.append("")
+            lines.append("**❌ 本轮淘汰教训（避坑清单）：**")
+            for f in failed:
+                lines.append(
+                    f"- `{f['candidate_id']}` ({f['title']}) 挂在 `{f['failed_gate']}`：{f['fail_reason']}"
+                )
+
+        pain = round_payload.get("top_remaining_pain")
+        if pain:
+            lines.append("")
+            lines.append(
+                f"**🎯 下轮定向探索建议**：当前领先策略最痛环境为 `{pain['regime']}`"
+                f"（{pain['trading_days']} 天，日均盈亏 `{pain['avg_daily_pnl']:,.0f}`，胜率 `{pain['win_rate']:.1%}`），"
+                "建议下一轮优先围绕该环境做温和约束或共振过滤。"
+            )
+        return "\n".join(lines)
+
+    def distill_round(
+        self,
+        round_num: int,
+        outcomes: list[tuple[HypothesisSpec, DiagnosticReport, GateReport]],
+        write_to_playbook: bool = True,
+    ) -> str:
+        """提炼一轮进化成果并写入 `playbook.md`。"""
+        passed_items: list[dict[str, Any]] = []
+        failed_items: list[dict[str, Any]] = []
+        best_diag: DiagnosticReport | None = None
+
+        for spec, diag, gate in outcomes:
+            entry = {
+                "candidate_id": spec.candidate_id,
+                "title": spec.title,
+                "hypothesis": spec.hypothesis,
+                "cagr": diag.cagr,
+                "cagr_delta": diag.cagr_delta,
+                "max_dd": diag.max_drawdown,
+                "max_dd_delta": diag.max_dd_delta,
+                "sharpe": diag.sharpe,
+                "sharpe_delta": diag.sharpe_delta,
+                "calmar": diag.calmar,
+                "calmar_delta": diag.calmar_delta,
+                "bull_upside_retention": diag.bull_upside_retention,
+            }
+            if gate.passed_all:
+                passed_items.append(entry)
+                if best_diag is None or diag.calmar > best_diag.calmar:
+                    best_diag = diag
+            else:
+                failed_chk = next((c for c in gate.checks if not c.passed), None)
+                entry["failed_gate"] = gate.failed_gate or "unknown"
+                entry["fail_reason"] = failed_chk.reason if failed_chk else "未通过门禁"
+                failed_items.append(entry)
+
+        if best_diag is None and outcomes:
+            best_diag = max((d for _, d, _ in outcomes), key=lambda x: x.calmar)
+
+        top_pain = (
+            best_diag.worst_macro_regimes[0]
+            if (best_diag and best_diag.worst_macro_regimes)
+            else None
+        )
+
+        payload = {
+            "round_num": round_num,
+            "passed": passed_items,
+            "failed": failed_items,
+            "top_remaining_pain": top_pain,
+        }
+
+        if self._adapter is not None:
+            prompt = (
+                f"以下是第 {round_num} 轮策略进化实验的成败结果，请总结 3~5 条可直接指导下一轮研究的精炼中文经验：\n"
+                f"{json.dumps(payload, ensure_ascii=False, indent=2)}"
+            )
+            lesson_md = self._adapter.reflect_round(prompt, payload)
+        else:
+            lesson_md = self.format_deterministic_reflection(payload)
+
+        if write_to_playbook:
+            self._memory.append_playbook_lesson(f"Round {round_num:02d} 反思总结", lesson_md)
+        return lesson_md
+
+
+# ============================================================
+# 4. EvolutionOrchestrator (串联四角色的单轮进化编排器)
+# ============================================================
+
+
+@dataclass
+class RoundOutcome:
+    """单轮自主进化执行结果摘要。"""
+
+    round_num: int
+    candidates_evaluated: int
+    passed_ids: list[str] = field(default_factory=list)
+    failed_ids: list[str] = field(default_factory=list)
+    reflection_markdown: str = ""
+    outcomes: list[tuple[HypothesisSpec, DiagnosticReport, GateReport]] = field(default_factory=list)
+
+
+class EvolutionOrchestrator:
+    """串联 Generator → Evaluator → Gatekeeper → Memory/PlaybookCurator 的研发期进化编排器。
+
+    安全红线：
+    - 仅在 `EVOLUTION_START_DATE ~ EVOLUTION_END_DATE` 内运行，绝不自动开启保险柜 Lockbox；
+    - 绝不修改任何实盘配置 (`config/trading/`)。
+    """
+
+    def __init__(
+        self,
+        evaluator: DiagnosticEvaluator,
+        gatekeeper: AntiOverfitGatekeeper,
+        memory: ExperimentMemory,
+        generator: HypothesisGenerator | None = None,
+        curator: PlaybookCurator | None = None,
+    ) -> None:
+        self._evaluator = evaluator
+        self._gatekeeper = gatekeeper
+        self._memory = memory
+        self._generator = generator or HypothesisGenerator(memory=memory)
+        self._curator = curator or PlaybookCurator(memory=memory)
+
+    def run_round(
+        self,
+        round_num: int,
+        candidates: list[HypothesisSpec] | None = None,
+        symbol: str = "QQQ",
+        start_date: date = EVOLUTION_START_DATE,
+        end_date: date = EVOLUTION_END_DATE,
+        max_candidates: int = 3,
+        reference_diag: DiagnosticReport | None = None,
+    ) -> RoundOutcome:
+        """执行一轮完整的研发期进化（提出假设 → 体检 → 过三关 → 存档 → 蒸馏错题本）。"""
+        self._memory.ensure_playbook_seeded()
+
+        specs = (
+            candidates
+            if candidates is not None
+            else self._generator.propose(
+                round_num=round_num,
+                reference_diag=reference_diag,
+                max_candidates=max_candidates,
+            )
+        )
+
+        outcomes: list[tuple[HypothesisSpec, DiagnosticReport, GateReport]] = []
+        passed_ids: list[str] = []
+        failed_ids: list[str] = []
+
+        for spec in specs:
+            diag = self._evaluator.evaluate(
+                spec,
+                symbol=symbol,
+                start_date=start_date,
+                end_date=end_date,
+                allow_lockbox=False,
+            )
+            gate = self._gatekeeper.screen_candidate(
+                spec,
+                diag,
+                primary_symbol=symbol,
+                start_date=start_date,
+                end_date=end_date,
+            )
+            self._memory.record_experiment(spec, diag, gate)
+            outcomes.append((spec, diag, gate))
+            if gate.passed_all:
+                passed_ids.append(spec.candidate_id)
+            else:
+                failed_ids.append(spec.candidate_id)
+
+        reflection = (
+            self._curator.distill_round(round_num, outcomes, write_to_playbook=True)
+            if outcomes
+            else ""
+        )
+
+        return RoundOutcome(
+            round_num=round_num,
+            candidates_evaluated=len(outcomes),
+            passed_ids=passed_ids,
+            failed_ids=failed_ids,
+            reflection_markdown=reflection,
+            outcomes=outcomes,
+        )

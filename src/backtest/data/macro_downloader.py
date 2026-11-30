@@ -35,7 +35,7 @@ import pyarrow.parquet as pq
 logger = logging.getLogger(__name__)
 
 
-# 默认宏观指标列表
+# 默认宏观指标列表 (Yahoo Finance)
 DEFAULT_MACRO_INDICATORS = [
     # 波动率
     "^VIX",      # CBOE Volatility Index
@@ -61,6 +61,13 @@ DEFAULT_MACRO_INDICATORS = [
     "HYG",       # High Yield Bond ETF
     "EEM",       # Emerging Markets ETF
     "SHV",       # Short Treasury ETF (cash proxy)
+]
+
+# 默认 FRED 官方免费宏观流动性指标列表 (免 API Key, 日频 CSV)
+DEFAULT_FRED_INDICATORS = [
+    "DFF",       # Federal Funds Effective Rate (联邦有效基准利率, %)
+    "DFII10",    # 10-Year Treasury Inflation-Indexed Real Yield (10Y TIPS 实际利率, %)
+    "T10Y2Y",    # 10-Year minus 2-Year Treasury Spread (10Y-2Y 收益率利差, %)
 ]
 
 
@@ -209,6 +216,111 @@ class MacroDownloader:
 
         # 更新数据目录
         self._update_catalog()
+
+        return results
+
+    def download_fred_indicators(
+        self,
+        indicators: list[str] | None = None,
+        start_date: date | None = None,
+        end_date: date | None = None,
+        timeout: float = 20.0,
+    ) -> dict[str, int]:
+        """从圣路易斯联储 FRED 公开 CSV 接口下载宏观流动性指标并合并至 macro_daily.parquet。
+
+        无需 API Key。典型指标:
+        - DFF: 联邦有效基准利率 (%)
+        - DFII10: 10 年期 TIPS 实际收益率 (%)
+        - T10Y2Y: 10Y-2Y 美债利差 (%)
+        """
+        import csv
+        import io
+        import time
+        import urllib.request
+
+        series_list = indicators or list(DEFAULT_FRED_INDICATORS)
+        results: dict[str, int] = {}
+        all_records: list[MacroEOD] = []
+
+        headers = {
+            "User-Agent": (
+                "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
+                "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
+            ),
+        }
+
+        for i, series_id in enumerate(series_list):
+            if i > 0:
+                time.sleep(min(self._rate_limit, 0.5))
+
+            url = f"https://fred.stlouisfed.org/graph/fredgraph.csv?id={series_id}"
+            if start_date is not None:
+                url += f"&cosd={start_date.isoformat()}"
+            if end_date is not None:
+                url += f"&coed={end_date.isoformat()}"
+            req = urllib.request.Request(url, headers=headers)
+            raw_text: str | None = None
+            last_err: Exception | None = None
+
+            # 优先走默认环境（可能配置了代理），失败回退直连
+            for opener in (
+                urllib.request.build_opener(),
+                urllib.request.build_opener(urllib.request.ProxyHandler({})),
+            ):
+                try:
+                    with opener.open(req, timeout=timeout) as resp:
+                        raw_text = resp.read().decode("utf-8")
+                    break
+                except Exception as exc:
+                    last_err = exc
+
+            if raw_text is None:
+                logger.error(f"Failed to download FRED {series_id}: {last_err}")
+                results[series_id] = 0
+                continue
+
+            reader = csv.reader(io.StringIO(raw_text))
+            header = next(reader, None)
+            if not header or len(header) < 2:
+                logger.warning(f"Unexpected FRED CSV format for {series_id}")
+                results[series_id] = 0
+                continue
+
+            count = 0
+            for row in reader:
+                if len(row) < 2:
+                    continue
+                dt_str, val_str = row[0].strip(), row[1].strip()
+                if not dt_str or not val_str or val_str == ".":
+                    continue
+                try:
+                    dt = date.fromisoformat(dt_str)
+                    val = float(val_str)
+                except ValueError:
+                    continue
+                if start_date and dt < start_date:
+                    continue
+                if end_date and dt > end_date:
+                    continue
+                all_records.append(
+                    MacroEOD(
+                        indicator=series_id,
+                        date=dt,
+                        open=val,
+                        high=val,
+                        low=val,
+                        close=val,
+                        volume=None,
+                    )
+                )
+                count += 1
+
+            results[series_id] = count
+            logger.info(f"Downloaded {count} FRED records for {series_id}")
+
+        if all_records:
+            self._save_parquet(all_records)
+            self._update_catalog()
 
         return results
 

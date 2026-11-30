@@ -265,6 +265,40 @@ def _create_leaps_smartrisk(**kwargs) -> StrategyProtocol:
     return LeapsSmartRiskStrategy(config)
 
 
+def _create_leaps_macro_smartrisk(**kwargs) -> StrategyProtocol:
+    """LEAPS + Macro SmartRisk: 3-tier SmartRisk + pluggable Tier 4 liquidity/valuation/ERP."""
+    from src.strategy.signals.macro_valuation import (
+        ERPModulatorConfig,
+        LiquidityModulatorConfig,
+        ValuationModulatorConfig,
+    )
+    from src.strategy.versions.leaps_macro_smartrisk import (
+        ExecutionGuardConfig,
+        LeapsMacroSmartRiskConfig,
+        LeapsMacroSmartRiskStrategy,
+    )
+    from src.strategy.versions.leaps_smartrisk import (
+        BearLimiterConfig,
+        PanicBreakerConfig,
+    )
+
+    cfg_kwargs = dict(kwargs)
+    for key, cls in (
+        ("liquidity", LiquidityModulatorConfig),
+        ("valuation", ValuationModulatorConfig),
+        ("erp", ERPModulatorConfig),
+        ("execution_guard", ExecutionGuardConfig),
+        ("panic", PanicBreakerConfig),
+        ("bear", BearLimiterConfig),
+    ):
+        if key in cfg_kwargs and isinstance(cfg_kwargs[key], dict):
+            cfg_kwargs[key] = cls(**cfg_kwargs[key])
+
+    cfg_kwargs.setdefault("name", "leaps_macro_smartrisk")
+    config = LeapsMacroSmartRiskConfig(**cfg_kwargs)
+    return LeapsMacroSmartRiskStrategy(config)
+
+
 def _create_leaps_short_put_v3(**kwargs) -> StrategyProtocol:
     """LEAPS V3: momentum LEAPS + short put spread overlay on idle cash."""
     from src.strategy.versions.leaps_short_put_v3 import (
@@ -412,6 +446,7 @@ _REGISTRY: dict[str, Any] = {
 
     # LEAPS SmartRisk (3-tier: panic + bear + vol target)
     "leaps_smartrisk": _create_leaps_smartrisk,
+    "leaps_macro_smartrisk": _create_leaps_macro_smartrisk,
 
     # LEAPS V3 (LEAPS + short put overlay)
     "leaps_short_put_v3": _create_leaps_short_put_v3,
