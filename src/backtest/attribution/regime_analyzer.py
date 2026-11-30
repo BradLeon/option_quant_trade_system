@@ -25,7 +25,7 @@ from __future__ import annotations
 import logging
 from collections import defaultdict
 from datetime import date, timedelta
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from src.backtest.attribution.models import (
     DailyAttribution,
@@ -48,11 +48,13 @@ class RegimeAnalyzer:
         data_provider: DataProvider,
         start_date: date,
         end_date: date,
+        valuation_index: str = "NDX",
     ) -> None:
         self._daily_attrs = daily_attributions
         self._data_provider = data_provider
         self._start_date = start_date
         self._end_date = end_date
+        self._valuation_index = valuation_index
 
         # 日归因索引
         self._attr_by_date: dict[date, DailyAttribution] = {
@@ -63,7 +65,7 @@ class RegimeAnalyzer:
         self._regimes: list[DayRegime] | None = None
 
     def label_all_days(self) -> list[DayRegime]:
-        """为每个交易日打 Regime 标签
+        """为每个交易日打 Regime 标签（含波动率/趋势/事件 + 宏观流动性/估值/ERP）
 
         Returns:
             按日期排序的 DayRegime 列表
@@ -71,10 +73,12 @@ class RegimeAnalyzer:
         if self._regimes is not None:
             return self._regimes
 
-        # 获取 VIX 数据
+        # 获取 VIX / SPY / 宏观利率 / 估值数据
         vix_data = self._fetch_vix_data()
-        # 获取 SPY 数据
         spy_data = self._fetch_spy_data()
+        tnx_data = self._fetch_macro_series("^TNX", lookback_days=120)
+        dff_data = self._fetch_macro_series("DFF", lookback_days=120)
+        val_data = self._fetch_valuation_data()
 
         # 生成 Regime 标签
         regimes: list[DayRegime] = []
@@ -87,7 +91,7 @@ class RegimeAnalyzer:
             spy_trend = self._classify_spy_trend(d, spy_data)
             event_type = self._classify_event(d)
 
-            # 综合标签
+            # 综合标签（保持向后兼容）
             parts = []
             if vix_level in ("ELEVATED", "HIGH"):
                 parts.append("HIGH_VOL")
@@ -103,6 +107,19 @@ class RegimeAnalyzer:
 
             regime_label = "_".join(parts)
 
+            # 宏观流动性 & 估值 & ERP 标签
+            tnx_close = tnx_data.get(d)
+            liquidity_regime = self._classify_liquidity_regime(d, tnx_data, dff_data)
+            val_point = val_data.get(d)
+            pe_ttm = val_point.pe_ttm if val_point else None
+            pe_pct_5y = val_point.pe_pct_5y if val_point else None
+            erp = val_point.erp if val_point else None
+            erp_pct_5y = val_point.erp_pct_5y if val_point else None
+
+            valuation_regime = self._classify_valuation_regime(pe_pct_5y)
+            erp_regime = self._classify_erp_regime(erp, erp_pct_5y)
+            macro_regime_label = f"{liquidity_regime}_{valuation_regime}_{erp_regime}"
+
             regimes.append(DayRegime(
                 date=d,
                 vix_close=vix_close,
@@ -111,6 +128,15 @@ class RegimeAnalyzer:
                 spy_trend=spy_trend,
                 event_type=event_type,
                 regime_label=regime_label,
+                liquidity_regime=liquidity_regime,
+                valuation_regime=valuation_regime,
+                erp_regime=erp_regime,
+                macro_regime_label=macro_regime_label,
+                tnx_close=tnx_close,
+                pe_ttm=pe_ttm,
+                pe_pct_5y=pe_pct_5y,
+                erp=erp,
+                erp_pct_5y=erp_pct_5y,
             ))
 
         self._regimes = regimes
@@ -169,7 +195,123 @@ class RegimeAnalyzer:
         stats = self.attribute_by_regime()
         return sorted(stats.values(), key=lambda s: s.avg_daily_pnl)[:n]
 
+    def attribute_by_macro_regime(self) -> dict[str, RegimeStats]:
+        """按宏观流动性/估值/ERP 综合标签归因"""
+        regimes = self.label_all_days()
+        groups: dict[str, list[tuple[DayRegime, DailyAttribution | None]]] = defaultdict(list)
+        for regime in regimes:
+            attr = self._attr_by_date.get(regime.date)
+            groups[regime.macro_regime_label].append((regime, attr))
+
+        results: dict[str, RegimeStats] = {}
+        for label, items in sorted(groups.items()):
+            daily_pnls = [attr.total_pnl if attr is not None else 0.0 for _, attr in items]
+            trading_days = len(daily_pnls)
+            total_pnl = sum(daily_pnls)
+            win_days = sum(1 for p in daily_pnls if p > 0)
+            sharpe = None
+            if trading_days >= 2:
+                try:
+                    from src.engine.portfolio.returns import calc_sharpe_ratio
+                    sharpe = calc_sharpe_ratio(daily_pnls)
+                except Exception:
+                    pass
+            results[label] = RegimeStats(
+                regime_label=label,
+                trading_days=trading_days,
+                total_pnl=total_pnl,
+                avg_daily_pnl=total_pnl / trading_days if trading_days > 0 else 0.0,
+                win_rate=win_days / trading_days if trading_days > 0 else 0.0,
+                max_daily_loss=min(daily_pnls) if daily_pnls else 0.0,
+                sharpe_ratio=sharpe,
+            )
+        return results
+
     # ========== 内部方法 ==========
+
+    def _fetch_macro_series(self, indicator: str, lookback_days: int = 120) -> dict[date, float]:
+        """获取任意宏观指标日级别数据"""
+        data: dict[date, float] = {}
+        try:
+            lookback_start = self._start_date - timedelta(days=lookback_days)
+            macro = self._data_provider.get_macro_data(
+                indicator=indicator,
+                start_date=lookback_start,
+                end_date=self._end_date,
+            )
+            for item in macro or []:
+                if hasattr(item, "date") and hasattr(item, "close") and item.close is not None:
+                    data[item.date] = float(item.close)
+        except Exception as e:
+            logger.debug(f"Failed to fetch macro {indicator}: {e}")
+        return data
+
+    def _fetch_valuation_data(self) -> dict[date, Any]:
+        """获取指数 Point-in-Time 估值序列（若 provider 支持）"""
+        if not hasattr(self._data_provider, "get_valuation_data"):
+            return {}
+        try:
+            items = self._data_provider.get_valuation_data(
+                index_code=self._valuation_index,
+                start_date=self._start_date,
+                end_date=self._end_date,
+            )
+            return {item.date: item for item in items or []}
+        except Exception as e:
+            logger.debug(f"Failed to fetch valuation {self._valuation_index}: {e}")
+            return {}
+
+    @staticmethod
+    def _classify_liquidity_regime(
+        d: date,
+        tnx_data: dict[date, float],
+        dff_data: dict[date, float],
+    ) -> str:
+        """按 60 个自然日约 2 个月利率动量划分流动性环境"""
+        tnx_now = tnx_data.get(d)
+        dff_now = dff_data.get(d)
+        if tnx_now is None and dff_now is None:
+            return "UNKNOWN"
+
+        def _past_val(series: dict[date, float], target_dt: date) -> float | None:
+            for offset in range(85, 105):
+                val = series.get(target_dt - timedelta(days=offset))
+                if val is not None:
+                    return val
+            return None
+
+        tnx_past = _past_val(tnx_data, d) if tnx_now is not None else None
+        dff_past = _past_val(dff_data, d) if dff_now is not None else None
+        tnx_chg = (tnx_now - tnx_past) if (tnx_now is not None and tnx_past is not None) else 0.0
+        dff_chg = (dff_now - dff_past) if (dff_now is not None and dff_past is not None) else 0.0
+
+        if tnx_chg >= 0.50 or dff_chg >= 0.25:
+            return "TIGHTENING"
+        if tnx_chg <= -0.35 or dff_chg <= -0.25:
+            return "EASING"
+        return "NEUTRAL"
+
+    @staticmethod
+    def _classify_valuation_regime(pe_pct_5y: float | None) -> str:
+        if pe_pct_5y is None:
+            return "UNKNOWN"
+        if pe_pct_5y >= 0.90:
+            return "EXTREME_HIGH"
+        if pe_pct_5y >= 0.75:
+            return "HIGH"
+        if pe_pct_5y <= 0.20:
+            return "DEEP_VALUE"
+        return "NORMAL"
+
+    @staticmethod
+    def _classify_erp_regime(erp: float | None, erp_pct_5y: float | None) -> str:
+        if erp is None and erp_pct_5y is None:
+            return "UNKNOWN"
+        if (erp_pct_5y is not None and erp_pct_5y <= 0.20) or (erp is not None and erp <= 0.0):
+            return "COMPRESSED"
+        if erp_pct_5y is not None and erp_pct_5y >= 0.80:
+            return "ATTRACTIVE"
+        return "NORMAL"
 
     def _fetch_vix_data(self) -> dict[date, float]:
         """获取 VIX 日级别数据"""
@@ -195,16 +337,17 @@ class RegimeAnalyzer:
         data: dict[date, float] = {}
         try:
             lookback_start = self._start_date - timedelta(days=15)
-            from src.data.models.kline import KlineType
+            from src.data.models.stock import KlineType
             bars = self._data_provider.get_history_kline(
                 symbol="SPY",
-                ktype=KlineType.DAILY,
+                ktype=KlineType.DAY,
                 start_date=lookback_start,
                 end_date=self._end_date,
             )
             for bar in bars:
                 if bar.close and bar.close > 0:
-                    data[bar.date] = bar.close
+                    bar_dt = bar.timestamp.date() if hasattr(bar.timestamp, "date") else bar.timestamp
+                    data[bar_dt] = bar.close
         except Exception as e:
             logger.warning(f"Failed to fetch SPY data: {e}")
         return data

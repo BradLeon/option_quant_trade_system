@@ -330,6 +330,18 @@ class DanjuanValuationDownloader:
 
         return {}
 
+    def _load_macro_close_series(self, indicator: str) -> dict[date, float]:
+        """从本地 macro_daily.parquet 读取指定宏观指标日收盘值"""
+        macro_path = self._data_dir / "macro_daily.parquet"
+        if not macro_path.exists():
+            return {}
+        mdf = pq.read_table(macro_path, columns=["indicator", "date", "close"]).to_pandas()
+        mdf["date"] = pd.to_datetime(mdf["date"]).dt.date
+        sub = mdf[mdf["indicator"] == indicator]
+        if sub.empty:
+            return {}
+        return dict(zip(sub["date"], sub["close"].astype(float)))
+
     def build_point_in_time_daily(self, raw_df: pd.DataFrame | None = None) -> pd.DataFrame:
         """基于原始周频+快照数据构建严格无未来函数的日频估值表 `valuation_daily.parquet`。
 
@@ -337,7 +349,9 @@ class DanjuanValuationDownloader:
         - 在任意日期 t，仅引用观测日期 d_0 <= t 的最近一条原始估值记录；
         - 若存在本地指数/ETF 收盘价（如 QQQ 对应 NDX），用 P(t) / P(d_ref) 动态缩放周内 PE/PB
           （反映股价每日波动而已披露 TTM 盈利在周内保持不变），绝不使用未来观测点做线性插值；
-        - 滚动 3 年 (756 日) / 5 年 (1260 日) 分位数严格仅用 <= t 的历史样本计算。
+        - 若本地存在 `^TNX` / `DFII10`，严格取 <= t 的最新利率计算名义/实际股权风险溢价
+          `erp = earnings_yield - tnx_yield` 与 `erp_real = earnings_yield - dfii10_yield`；
+        - 滚动 3 年 (756 日) / 5 年 (1260 日) PE 与 ERP 分位数严格仅用 <= t 的历史样本计算。
         """
         if raw_df is None:
             if not self.raw_parquet_path.exists():
@@ -347,6 +361,21 @@ class DanjuanValuationDownloader:
         raw_df = raw_df.copy()
         raw_df["date"] = pd.to_datetime(raw_df["date"]).dt.date
 
+        tnx_map = self._load_macro_close_series("^TNX")
+        dfii10_map = self._load_macro_close_series("DFII10")
+        sorted_tnx_dates = sorted(tnx_map.keys())
+        sorted_dfii10_dates = sorted(dfii10_map.keys())
+
+        def _latest_le(series_map: dict[date, float], sorted_dates: list[date], target_dt: date) -> float | None:
+            if not sorted_dates:
+                return None
+            if target_dt in series_map:
+                return series_map[target_dt]
+            # 二分查找 <= target_dt 最近一天，绝不引用未来日期
+            import bisect
+            idx = bisect.bisect_right(sorted_dates, target_dt) - 1
+            return series_map[sorted_dates[idx]] if idx >= 0 else None
+
         daily_frames: list[pd.DataFrame] = []
 
         for index_code, group in raw_df.groupby("index_code"):
@@ -355,15 +384,6 @@ class DanjuanValuationDownloader:
 
             price_map = self._load_price_series(str(index_code))
             sorted_price_dates = sorted(price_map.keys())
-
-            def get_ref_price(target_dt: date) -> float | None:
-                if not sorted_price_dates:
-                    return None
-                if target_dt in price_map:
-                    return price_map[target_dt]
-                # 取 <= target_dt 最近一个交易日收盘价（绝不向后取）
-                candidates = [d for d in sorted_price_dates if d <= target_dt]
-                return price_map[candidates[-1]] if candidates else None
 
             all_dates = sorted(
                 set(group["date"].tolist())
@@ -391,8 +411,8 @@ class DanjuanValuationDownloader:
                     pe_ttm = base_pe
                     pb = base_pb
                 else:
-                    ref_p = get_ref_price(anchor_dt)
-                    cur_p = get_ref_price(dt)
+                    ref_p = _latest_le(price_map, sorted_price_dates, anchor_dt)
+                    cur_p = _latest_le(price_map, sorted_price_dates, dt)
                     if ref_p and cur_p and ref_p > 0:
                         scale = cur_p / ref_p
                         pe_ttm = base_pe * scale
@@ -402,6 +422,13 @@ class DanjuanValuationDownloader:
                         pb = base_pb
 
                 earnings_yield = (1.0 / pe_ttm) if pe_ttm > 0 else np.nan
+                tnx_raw = _latest_le(tnx_map, sorted_tnx_dates, dt)
+                dfii10_raw = _latest_le(dfii10_map, sorted_dfii10_dates, dt)
+                tnx_yield = (tnx_raw / 100.0) if tnx_raw is not None else np.nan
+                dfii10_yield = (dfii10_raw / 100.0) if dfii10_raw is not None else np.nan
+                erp = (earnings_yield - tnx_yield) if (not np.isnan(earnings_yield) and not np.isnan(tnx_yield)) else np.nan
+                erp_real = (earnings_yield - dfii10_yield) if (not np.isnan(earnings_yield) and not np.isnan(dfii10_yield)) else np.nan
+
                 rows.append({
                     "index_code": str(index_code),
                     "date": dt,
@@ -409,6 +436,10 @@ class DanjuanValuationDownloader:
                     "earnings_yield": earnings_yield,
                     "pb": pb,
                     "roe": roe,
+                    "tnx_yield": tnx_yield,
+                    "dfii10_yield": dfii10_yield,
+                    "erp": erp,
+                    "erp_real": erp_real,
                     "anchor_obs_date": anchor_dt,
                     "is_observed": is_observed,
                 })
@@ -419,6 +450,12 @@ class DanjuanValuationDownloader:
             )
             idx_df["pe_pct_5y"] = compute_trailing_percentile(
                 idx_df["pe_ttm"].to_numpy(), window=1260, min_periods=100
+            )
+            idx_df["erp_pct_3y"] = compute_trailing_percentile(
+                idx_df["erp"].to_numpy(), window=756, min_periods=50
+            )
+            idx_df["erp_pct_5y"] = compute_trailing_percentile(
+                idx_df["erp"].to_numpy(), window=1260, min_periods=100
             )
             daily_frames.append(idx_df)
 
@@ -433,10 +470,16 @@ class DanjuanValuationDownloader:
             ("earnings_yield", pa.float64()),
             ("pb", pa.float64()),
             ("roe", pa.float64()),
+            ("tnx_yield", pa.float64()),
+            ("dfii10_yield", pa.float64()),
+            ("erp", pa.float64()),
+            ("erp_real", pa.float64()),
             ("anchor_obs_date", pa.date32()),
             ("is_observed", pa.bool_()),
             ("pe_pct_3y", pa.float64()),
             ("pe_pct_5y", pa.float64()),
+            ("erp_pct_3y", pa.float64()),
+            ("erp_pct_5y", pa.float64()),
         ])
         table = pa.Table.from_pandas(result_df, schema=schema, preserve_index=False)
         pq.write_table(table, self.daily_parquet_path)

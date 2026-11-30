@@ -26,6 +26,7 @@ from src.data.models.margin import (
 from src.data.models.option import OptionChain, OptionContract, OptionQuote
 from src.data.models.stock import KlineBar, StockQuote, StockVolatility
 from src.data.models.technical import TechnicalData
+from src.data.models.valuation import ValuationData
 
 __all__ = [
     # Account models
@@ -60,4 +61,5 @@ __all__ = [
     # Other models
     "Fundamental",
     "MacroData",
+    "ValuationData",
 ]

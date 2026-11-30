@@ -98,6 +98,12 @@ class SyntheticOptionFallbackProvider:
     def get_macro_data(self, indicator: str, start_date: date, end_date: date):
         return self._base.get_macro_data(indicator, start_date, end_date)
 
+    def get_valuation_data(self, index_code: str, start_date: date, end_date: date):
+        return self._base.get_valuation_data(index_code, start_date, end_date)
+
+    def get_latest_valuation(self, index_code: str, as_of: date | None = None):
+        return self._base.get_latest_valuation(index_code, as_of=as_of)
+
     def get_stock_volatility(self, symbol: str):
         return self._base.get_stock_volatility(symbol)
 

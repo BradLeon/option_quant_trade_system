@@ -330,7 +330,7 @@ class SliceStats:
 
 @dataclass
 class DayRegime:
-    """日级别市场 Regime 标签"""
+    """日级别市场 Regime 标签（含波动率/趋势/事件 + 宏观流动性/估值/ERP 环境）"""
 
     date: date
     vix_close: float = 0.0
@@ -339,6 +339,17 @@ class DayRegime:
     spy_trend: str = "NEUTRAL"  # BULLISH / BEARISH / NEUTRAL
     event_type: str = "NONE"  # FOMC / CPI / JOBS / NONE
     regime_label: str = ""  # 综合标签, e.g. "HIGH_VOL_BEARISH_FOMC"
+
+    # 宏观流动性与估值维度（向后兼容，缺失时默认 UNKNOWN / None）
+    liquidity_regime: str = "UNKNOWN"  # TIGHTENING / EASING / NEUTRAL / UNKNOWN
+    valuation_regime: str = "UNKNOWN"  # EXTREME_HIGH / HIGH / NORMAL / DEEP_VALUE / UNKNOWN
+    erp_regime: str = "UNKNOWN"  # COMPRESSED / NORMAL / ATTRACTIVE / UNKNOWN
+    macro_regime_label: str = ""  # e.g. "TIGHTENING_HIGH_COMPRESSED"
+    tnx_close: float | None = None
+    pe_ttm: float | None = None
+    pe_pct_5y: float | None = None
+    erp: float | None = None
+    erp_pct_5y: float | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -349,6 +360,15 @@ class DayRegime:
             "spy_trend": self.spy_trend,
             "event_type": self.event_type,
             "regime_label": self.regime_label,
+            "liquidity_regime": self.liquidity_regime,
+            "valuation_regime": self.valuation_regime,
+            "erp_regime": self.erp_regime,
+            "macro_regime_label": self.macro_regime_label,
+            "tnx_close": self.tnx_close,
+            "pe_ttm": self.pe_ttm,
+            "pe_pct_5y": self.pe_pct_5y,
+            "erp": self.erp,
+            "erp_pct_5y": self.erp_pct_5y,
         }
 
 
