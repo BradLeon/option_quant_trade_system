@@ -17,23 +17,28 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 import urllib.request
 from dataclasses import dataclass, field
 from datetime import date
+from pathlib import Path
 from typing import Any, Protocol, runtime_checkable
 
 from src.rsi.evaluator import DiagnosticEvaluator
 from src.rsi.gatekeeper import AntiOverfitGatekeeper
 from src.rsi.memory import ExperimentMemory
 from src.rsi.models import (
+    ALLOWED_ADD_COOLDOWN_DAYS,
     ALLOWED_CAPS,
     ALLOWED_ERP_FLOORS,
     ALLOWED_HIGH_PERCENTILES,
     ALLOWED_LOOKBACK_DAYS,
     ALLOWED_LOW_PERCENTILES,
+    ALLOWED_MAX_MOMENTUM_SCORES,
     ALLOWED_PCT_WINDOWS,
     ALLOWED_RATE_BPS,
     ALLOWED_RATE_LEVELS,
+    ALLOWED_REBALANCE_THRESHOLDS,
     ALLOWED_SMA_DAYS,
     DiagnosticReport,
     EVOLUTION_END_DATE,
@@ -68,6 +73,54 @@ class BrainAdapter(Protocol):
     ) -> str: ...
 
 
+GEMINI_OPENAI_BASE_URL = "https://generativelanguage.googleapis.com/v1beta/openai"
+DEFAULT_GEMINI_MODEL = "gemini-2.5-flash"
+
+
+def _load_dotenv_if_present(dotenv_path: Path | None = None) -> None:
+    """温和加载项目根目录 .env（不覆盖已存在的环境变量）。"""
+    path = dotenv_path or (Path.cwd() / ".env")
+    if not path.exists():
+        return
+    try:
+        from dotenv import load_dotenv  # type: ignore
+
+        load_dotenv(dotenv_path=path, override=False)
+        return
+    except Exception:
+        pass
+    try:
+        for raw_line in path.read_text(encoding="utf-8").splitlines():
+            line = raw_line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            key, val = line.split("=", 1)
+            key = key.strip()
+            val = val.strip().strip('"').strip("'")
+            if key and key not in os.environ:
+                os.environ[key] = val
+    except Exception as exc:
+        logger.debug(f"Failed to parse .env: {exc}")
+
+
+def _is_valid_api_key(val: str | None) -> bool:
+    if not val:
+        return False
+    cleaned = val.strip()
+    if not cleaned:
+        return False
+    low = cleaned.lower()
+    if low.startswith("your-") or low.startswith("your_") or low in ("changeme", "placeholder", "xxx"):
+        return False
+    return True
+
+
+def _strip_json_fences(raw: str) -> str:
+    txt = raw.strip()
+    m = re.match(r"^```(?:json)?\s*(.*?)\s*```$", txt, flags=re.DOTALL | re.IGNORECASE)
+    return m.group(1).strip() if m else txt
+
+
 class OpenAICompatibleBrainAdapter:
     """标准 OpenAI 兼容协议 LLM 客户端（零额外依赖，支持 Gemini/OpenAI/DeepSeek 等）。"""
 
@@ -78,14 +131,38 @@ class OpenAICompatibleBrainAdapter:
         model: str | None = None,
         timeout: float = 60.0,
     ) -> None:
-        self._api_key = api_key or os.environ.get("RSI_LLM_API_KEY", "")
-        self._base_url = (base_url or os.environ.get("RSI_LLM_BASE_URL", "https://api.openai.com/v1")).rstrip("/")
-        self._model = model or os.environ.get("RSI_LLM_MODEL", "gpt-4o-mini")
+        _load_dotenv_if_present()
+        if api_key:
+            self._api_key = api_key
+            self._base_url = (base_url or os.environ.get("RSI_LLM_BASE_URL", "https://api.openai.com/v1")).rstrip("/")
+            self._model = model or os.environ.get("RSI_LLM_MODEL", "gpt-4o-mini")
+        elif _is_valid_api_key(os.environ.get("RSI_LLM_API_KEY")):
+            self._api_key = os.environ["RSI_LLM_API_KEY"].strip()
+            self._base_url = (base_url or os.environ.get("RSI_LLM_BASE_URL", "https://api.openai.com/v1")).rstrip("/")
+            self._model = model or os.environ.get("RSI_LLM_MODEL", "gpt-4o-mini")
+        elif _is_valid_api_key(os.environ.get("GEMINI_API_KEY")):
+            self._api_key = os.environ["GEMINI_API_KEY"].strip()
+            self._base_url = (
+                base_url
+                or os.environ.get("GEMINI_BASE_URL")
+                or os.environ.get("RSI_LLM_BASE_URL")
+                or GEMINI_OPENAI_BASE_URL
+            ).rstrip("/")
+            self._model = (
+                model
+                or os.environ.get("GEMINI_MODEL")
+                or os.environ.get("RSI_LLM_MODEL")
+                or DEFAULT_GEMINI_MODEL
+            )
+        else:
+            self._api_key = ""
+            self._base_url = (base_url or os.environ.get("RSI_LLM_BASE_URL", "https://api.openai.com/v1")).rstrip("/")
+            self._model = model or os.environ.get("RSI_LLM_MODEL", "gpt-4o-mini")
         self._timeout = timeout
 
     def _chat(self, system_prompt: str, user_prompt: str, json_mode: bool = False) -> str:
         if not self._api_key:
-            raise RuntimeError("Missing RSI_LLM_API_KEY for OpenAICompatibleBrainAdapter")
+            raise RuntimeError("Missing RSI_LLM_API_KEY or GEMINI_API_KEY for OpenAICompatibleBrainAdapter")
 
         body: dict[str, Any] = {
             "model": self._model,
@@ -125,7 +202,7 @@ class OpenAICompatibleBrainAdapter:
             user_prompt=prompt,
             json_mode=True,
         )
-        parsed = json.loads(raw)
+        parsed = json.loads(_strip_json_fences(raw))
         items = parsed.get("candidates", parsed if isinstance(parsed, list) else [])
         return list(items)[:max_candidates]
 
@@ -135,6 +212,19 @@ class OpenAICompatibleBrainAdapter:
             user_prompt=prompt,
             json_mode=False,
         )
+
+
+def resolve_default_brain_adapter() -> BrainAdapter:
+    """根据 .env / 环境变量自动选择大脑：优先 RSI_LLM_API_KEY / GEMINI_API_KEY，否则回退离线启发式大脑。"""
+    _load_dotenv_if_present()
+    mode = os.environ.get("RSI_BRAIN_MODE", "auto").strip().lower()
+    if mode == "heuristic":
+        return DiagnosticGuidedBrainAdapter()
+    if _is_valid_api_key(os.environ.get("RSI_LLM_API_KEY")) or _is_valid_api_key(os.environ.get("GEMINI_API_KEY")):
+        adapter = OpenAICompatibleBrainAdapter()
+        logger.info(f"RSI Brain using OpenAICompatibleBrainAdapter (model={adapter._model}, base={adapter._base_url})")
+        return adapter
+    return DiagnosticGuidedBrainAdapter()
 
 
 class DiagnosticGuidedBrainAdapter:
@@ -450,12 +540,13 @@ class HypothesisGenerator:
         adapter: BrainAdapter | None = None,
     ) -> None:
         self._memory = memory
-        self._adapter: BrainAdapter = adapter or DiagnosticGuidedBrainAdapter()
+        self._adapter: BrainAdapter = adapter or resolve_default_brain_adapter()
 
     @staticmethod
     def allowed_grid_schema() -> dict[str, Any]:
         return {
             "max_active_modulators": 2,
+            "available_blocks": ["liquidity", "valuation", "erp", "execution_guard"],
             "lookback_days": sorted(ALLOWED_LOOKBACK_DAYS),
             "sma_days": sorted(ALLOWED_SMA_DAYS),
             "high_percentiles": sorted(ALLOWED_HIGH_PERCENTILES),
@@ -465,6 +556,9 @@ class HypothesisGenerator:
             "rate_bps": sorted(ALLOWED_RATE_BPS),
             "rate_levels": sorted(ALLOWED_RATE_LEVELS),
             "erp_floors": sorted(ALLOWED_ERP_FLOORS),
+            "max_momentum_scores": sorted(ALLOWED_MAX_MOMENTUM_SCORES),
+            "rebalance_thresholds": sorted(ALLOWED_REBALANCE_THRESHOLDS),
+            "add_cooldown_days": sorted(ALLOWED_ADD_COOLDOWN_DAYS),
         }
 
     def build_proposal_context(
@@ -526,6 +620,7 @@ class HypothesisGenerator:
             f"{json.dumps(context['recent_experiments'], ensure_ascii=False, indent=2)}\n\n"
             f"请输出 JSON: {{\"candidates\": [{{\"candidate_id\", \"title\", \"hypothesis\", "
             f"\"expected_effect\" (reduce_drawdown|improve_sharpe|improve_calmar|improve_cagr), "
+            f"\"referenced_lessons\" (引用的错题本条目标题列表), "
             f"\"strategy_kwargs\"}}]}}。"
         )
 

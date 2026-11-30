@@ -1511,24 +1511,25 @@ class IBKRProvider(DataProvider, AccountProvider):
 
         Uses historical data for index symbols like VIX.
         """
-        # For indices like ^VIX, we can use kline data
-        # Map common indicator symbols to IBKR format
+        # For indices like ^VIX / ^VIX3M, map Yahoo-style caret symbols to IBKR format
         symbol_map = {
             "^VIX": "VIX",
+            "^VIX3M": "VIX3M",
             "^TNX": "TNX",
+            "^IRX": "IRX",
             "^SPX": "SPX",
             "^NDX": "NDX",
         }
 
-        ibkr_symbol = symbol_map.get(indicator, indicator)
+        ibkr_symbol = symbol_map.get(indicator, indicator.lstrip("^"))
 
         try:
             # Try to get as index data
             contract = Contract()
             contract.symbol = ibkr_symbol
             contract.secType = "IND"
-            # VIX, TNX, and other CBOE indices need CBOE exchange
-            cboe_indices = {"VIX", "TNX", "TYX", "IRX", "VXN"}
+            # VIX, VIX3M, TNX, and other CBOE indices need CBOE exchange
+            cboe_indices = {"VIX", "VIX3M", "TNX", "TYX", "IRX", "VXN"}
             contract.exchange = "CBOE" if ibkr_symbol in cboe_indices else "SMART"
             contract.currency = "USD"
 
@@ -1548,7 +1549,7 @@ class IBKRProvider(DataProvider, AccountProvider):
                     useRTH=True,
                 )
 
-                return [
+                rows = [
                     MacroData.from_kline(
                         indicator=indicator,
                         data_date=bar.date if isinstance(bar.date, date) else datetime.strptime(str(bar.date), "%Y-%m-%d").date(),
@@ -1562,8 +1563,29 @@ class IBKRProvider(DataProvider, AccountProvider):
                     for bar in bars
                     if start_date <= (bar.date if isinstance(bar.date, date) else datetime.strptime(str(bar.date), "%Y-%m-%d").date()) <= end_date
                 ]
+                if rows:
+                    return rows
         except Exception as e:
-            logger.warning(f"Could not get macro data for {indicator}: {e}")
+            logger.warning(f"Could not get macro data for {indicator} from IBKR: {e}")
+
+        # Fallback to YahooProvider when IBKR lacks index historical subscription (e.g. ^VIX3M on paper)
+        try:
+            from src.data.providers.yahoo_provider import YahooProvider
+
+            yahoo = getattr(self, "_yahoo_macro_fallback", None)
+            if yahoo is None:
+                yahoo = YahooProvider()
+                self._yahoo_macro_fallback = yahoo
+            yahoo_rows = yahoo.get_macro_data(indicator, start_date, end_date + timedelta(days=1))
+            if yahoo_rows:
+                filtered = [r for r in yahoo_rows if start_date <= r.date <= end_date]
+                if filtered:
+                    logger.info(
+                        f"IBKR macro data empty for {indicator}; fell back to YahooProvider ({len(filtered)} bars)"
+                    )
+                    return filtered
+        except Exception as y_err:
+            logger.warning(f"Yahoo macro fallback failed for {indicator}: {y_err}")
 
         return []
 

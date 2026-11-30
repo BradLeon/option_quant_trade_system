@@ -1,0 +1,25 @@
+# leaps_smartrisk_fast_derisk — RSI Round 02 优胜策略 (r02_p0_fast_derisk) 实盘/Paper 风控覆盖
+#
+# 继承 base_option_strategy.yaml，与 leaps_smartrisk.yaml 保持一致的 Long LEAPS Call 风控限额。
+#
+# 策略特征:
+# - 完全继承 leaps_smartrisk 3-Tier 风控（动量打分 + Vol Target + VIX/VIX3M 恐慌熔断 + SMA200 慢熊限幅）
+# - 新增 P0 不对称再平衡冷却期（慢加仓、快减仓）：加仓保留 5 个交易日冷却期，但风险降仓跳过冷却期立即执行
+# - 仅买入 LEAPS Call (BUY) + 现金管理 ETF (SHV)，无 naked short，无保证金风险
+# - 无需新增外部数据源（不依赖 Tier 4 蛋卷估值或 FRED）
+
+risk_limits:
+  # Signal-Level: Long option 不占维持保证金
+  max_margin_utilization: 0.90
+  min_available_margin: 0
+
+  # Order-Level: 允许单笔 LEAPS 建仓/再平衡订单达到 50% NLV
+  max_order_value_pct: 0.50
+  max_projected_margin_utilization: 0.95
+
+  # Daily Limits: 允许单日完成 LEAPS 目标建仓/加减仓
+  daily_max_value_pct_per_underlying: 50.0
+  daily_max_total_value_pct: 60.0
+
+  # Kelly
+  kelly_fraction: 0.50

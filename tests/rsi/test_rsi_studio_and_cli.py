@@ -122,6 +122,8 @@ def test_cockpit_html_self_contained_with_all_five_panels(tmp_path: Path):
         "tab-gatekeeper",
         "tab-playbook",
         "tab-lockbox",
+        "toggleLockboxCard",
+        "setAllLockboxExpanded",
         "r01_liq_dual",
         "TIGHTENING_HIGH_COMPRESSED",
         "SHADOW_APPROVED",
@@ -133,7 +135,8 @@ def test_cockpit_html_self_contained_with_all_five_panels(tmp_path: Path):
     assert "const LIVE_MODE = true;" in live_html
 
 
-def test_studio_service_interactive_proposals_playbook_and_decisions(tmp_path: Path):
+def test_studio_service_interactive_proposals_playbook_and_decisions(tmp_path: Path, monkeypatch):
+    monkeypatch.setenv("RSI_BRAIN_MODE", "heuristic")
     svc = StudioService(rsi_dir=tmp_path, data_dir="data/backtest")
     proposed = svc.propose_new_round(max_candidates=3)
     assert len(proposed) == 3
@@ -162,7 +165,8 @@ def test_studio_service_interactive_proposals_playbook_and_decisions(tmp_path: P
     assert (tmp_path / "rsi_studio.html").exists()
 
 
-def test_cli_propose_playbook_and_render(tmp_path: Path):
+def test_cli_propose_playbook_and_render(tmp_path: Path, monkeypatch):
+    monkeypatch.setenv("RSI_BRAIN_MODE", "heuristic")
     cli_main(["--rsi-dir", str(tmp_path), "propose", "--count", "2"])
     cli_main(["--rsi-dir", str(tmp_path), "playbook-add", "--title", "CLI 测试经验", "--body", "验证写入"])
     cli_main(["--rsi-dir", str(tmp_path), "status"])

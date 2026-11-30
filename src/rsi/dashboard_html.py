@@ -441,6 +441,8 @@ let STATE = {state_json};
 const MARKET_MILESTONES = {milestones_json};
 let SELECTED_PROPOSALS = new Set();
 let ACTIVE_EXP_ID = null;
+let EXPANDED_LOCKBOX_IDS = new Set();
+let LOCKBOX_INIT_DONE = false;
 let POLL_TIMER = null;
 const CHART_STORE = {{}}; // chartKey -> {{ diag, scaleMode, tradeFilter, activeSwingIdx }}
 
@@ -1560,71 +1562,205 @@ function lockboxVerdict(e, lb) {{
   return {{ cls: "amber", text: "⚖️ 谨慎观察（通过底线，但近两年略逊于基准）", note: "虽然未触发样本外崩盘底线，但 2025~2026 收益/回撤弱于原版基准；请重点查看下方「自动分歧归因」和「仓位暴露图」判断是正常防守代价还是规则误触发，再决定是否上线。" }};
 }}
 
+function toggleLockboxCard(cid, forceState) {{
+  LOCKBOX_INIT_DONE = true;
+  if (forceState === true) EXPANDED_LOCKBOX_IDS.add(cid);
+  else if (forceState === false) EXPANDED_LOCKBOX_IDS.delete(cid);
+  else if (EXPANDED_LOCKBOX_IDS.has(cid)) EXPANDED_LOCKBOX_IDS.delete(cid);
+  else EXPANDED_LOCKBOX_IDS.add(cid);
+  renderLockbox();
+}}
+
+function focusLockboxCard(cid) {{
+  LOCKBOX_INIT_DONE = true;
+  if (EXPANDED_LOCKBOX_IDS.has(cid) && EXPANDED_LOCKBOX_IDS.size === 1) {{
+    EXPANDED_LOCKBOX_IDS.delete(cid);
+  }} else {{
+    EXPANDED_LOCKBOX_IDS.add(cid);
+  }}
+  renderLockbox();
+  const el = document.getElementById("lb_card_" + cid);
+  if (el) el.scrollIntoView({{ behavior: "smooth", block: "nearest" }});
+}}
+
+function setAllLockboxExpanded(expand) {{
+  LOCKBOX_INIT_DONE = true;
+  EXPANDED_LOCKBOX_IDS.clear();
+  if (expand) {{
+    const exps = (STATE.experiments || []).filter(e => e.gate_report?.eligible_for_lockbox || e.status === "LOCKBOX_PASSED" || e.status === "LOCKBOX_FAILED");
+    exps.forEach(e => EXPANDED_LOCKBOX_IDS.add(e.candidate_id));
+  }}
+  renderLockbox();
+}}
+
+function latestPromotionOf(cid) {{
+  const decs = (STATE.promotion_decisions || []).filter(d => d.candidate_id === cid);
+  return decs.length ? decs[0] : null;
+}}
+
+function promoBadgeHtml(dec) {{
+  if (!dec) return "";
+  const map = {{
+    "SHADOW_APPROVED": ["green", "🟢 已批准影子盘"],
+    "DEFERRED": ["amber", "⏸️ 已暂缓"],
+    "REJECTED": ["red", "❌ 已驳回"],
+  }};
+  const [cls, txt] = map[dec.decision] || ["blue", dec.decision];
+  return `<span class="badge ${{cls}}" title="审批时间: ${{esc(dec.decided_at || '')}} ${{esc(dec.note || '')}}">${{txt}}</span>`;
+}}
+
 function renderLockbox() {{
   const exps = (STATE.experiments || []).filter(e => e.gate_report?.eligible_for_lockbox || e.status === "LOCKBOX_PASSED" || e.status === "LOCKBOX_FAILED");
   const area = document.getElementById("lockboxCandidatesArea");
   if (!exps.length) {{
     area.innerHTML = `<div class="card"><div class="empty">目前尚无通过 Gate 1~3 的候选策略。请先在「1. 大脑提案」勾选候选并完成研发期三关考核，优胜者会自动出现在这里等待你手动解锁保险柜。</div></div>`;
   }} else {{
-    area.innerHTML = exps.map(e => {{
+    // 首次进入仅默认展开 1 个代表策略，其余折叠，避免多策略堆叠过长
+    if (!LOCKBOX_INIT_DONE) {{
+      LOCKBOX_INIT_DONE = true;
+      const firstOpened = exps.find(e => Boolean(e.gate_report?.lockbox_report)) || exps[0];
+      if (firstOpened) EXPANDED_LOCKBOX_IDS.add(firstOpened.candidate_id);
+    }}
+
+    const summaryRows = exps.map(e => {{
+      const lb = e.gate_report?.lockbox_report;
+      const verdict = lockboxVerdict(e, lb);
+      const latestDec = latestPromotionOf(e.candidate_id);
+      const isOpen = EXPANDED_LOCKBOX_IDS.has(e.candidate_id);
+      return `
+        <tr class="clickable ${{isOpen ? 'active-row' : ''}}" onclick="focusLockboxCard('${{esc(e.candidate_id)}}')">
+          <td>
+            <span style="display:inline-block;width:16px;color:var(--accent);">${{isOpen ? '▼' : '▶'}}</span>
+            <strong>${{esc(e.candidate_id)}}</strong>
+            <div class="muted" style="font-size:12px;margin-left:20px;">${{esc(e.title)}}</div>
+          </td>
+          <td>R${{e.round_num}}</td>
+          <td>${{fmtPct(e.cagr)}} / ${{fmtNum(e.calmar)}}</td>
+          <td>${{lb ? `${{fmtPct(lb.cagr)}} ${{deltaSpan(lb.cagr_delta, false, true)}}` : '<span class="muted">未开柜</span>'}}</td>
+          <td>${{lb ? `${{fmtPct(lb.max_drawdown)}} ${{deltaSpan(lb.max_dd_delta, true, true)}}` : '<span class="muted">-</span>'}}</td>
+          <td>${{lb ? `${{fmtNum(lb.sharpe)}} / ${{fmtNum(lb.calmar)}}` : '<span class="muted">-</span>'}}</td>
+          <td><span class="badge ${{verdict.cls}}">${{verdict.text}}</span> ${{promoBadgeHtml(latestDec)}}</td>
+          <td style="text-align:right;" onclick="event.stopPropagation();">
+            <button class="btn sm secondary ${{isOpen ? 'active' : ''}}" onclick="toggleLockboxCard('${{esc(e.candidate_id)}}')">${{isOpen ? '▲ 收起报告' : '▼ 展开报告'}}</button>
+          </td>
+        </tr>
+      `;
+    }}).join("");
+
+    const overviewCard = `
+      <div class="card">
+        <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:10px; margin-bottom:10px;">
+          <h2 style="margin:0;">🗂️ 保险柜候选一览总表（共 ${{exps.length}} 个 · 当前展开 ${{exps.filter(e => EXPANDED_LOCKBOX_IDS.has(e.candidate_id)).length}} 个，点击任意行缩放详情）</h2>
+          <div class="toolbar" style="margin:0;">
+            <button class="btn sm secondary" onclick="setAllLockboxExpanded(true)">📂 全部展开</button>
+            <button class="btn sm secondary" onclick="setAllLockboxExpanded(false)">📁 全部收起</button>
+          </div>
+        </div>
+        <div style="overflow-x:auto;">
+          <table>
+            <thead>
+              <tr>
+                <th>候选策略</th>
+                <th>轮次</th>
+                <th>研发期 CAGR / Calmar</th>
+                <th>样本外 CAGR (vs基准)</th>
+                <th>样本外 MaxDD (vs基准)</th>
+                <th>样本外 Sharpe / Calmar</th>
+                <th>推荐评级 / 审批状态</th>
+                <th style="text-align:right;">操作</th>
+              </tr>
+            </thead>
+            <tbody>${{summaryRows}}</tbody>
+          </table>
+        </div>
+      </div>
+    `;
+
+    const cardsHtml = exps.map(e => {{
       const lb = e.gate_report?.lockbox_report;
       const opened = Boolean(lb);
-      const passedLb = e.status === "LOCKBOX_PASSED";
+      const isOpen = EXPANDED_LOCKBOX_IDS.has(e.candidate_id);
       const verdict = lockboxVerdict(e, lb);
+      const latestDec = latestPromotionOf(e.candidate_id);
       const lbCmd = `.venv/bin/python -m src.rsi.cli lockbox-verify ${{e.candidate_id}}`;
       const lbChartKey = "lb_" + e.candidate_id;
 
+      const compactMetrics = opened
+        ? `样本外 CAGR <strong>${{fmtPct(lb.cagr)}}</strong> (${{deltaSpan(lb.cagr_delta, false, true)}}) · MaxDD <strong>${{fmtPct(lb.max_drawdown)}}</strong> (${{deltaSpan(lb.max_dd_delta, true, true)}}) · Sharpe <strong>${{fmtNum(lb.sharpe)}}</strong> · Calmar <strong>${{fmtNum(lb.calmar)}}</strong>`
+        : `研发期 (2016~2024): CAGR ${{fmtPct(e.cagr)}} · MaxDD ${{fmtPct(e.max_drawdown)}} · Sharpe ${{fmtNum(e.sharpe)}} · Calmar ${{fmtNum(e.calmar)}}`;
+
       return `
-        <div class="card">
-          <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:10px;">
+        <div class="card" id="lb_card_${{esc(e.candidate_id)}}" style="border-color:${{isOpen ? 'var(--accent)' : 'var(--border)'}};">
+          <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:10px; cursor:pointer;" onclick="toggleLockboxCard('${{esc(e.candidate_id)}}')">
             <div>
-              <h2 style="margin:0;">${{esc(e.candidate_id)}} — ${{esc(e.title)}}</h2>
-              <div class="muted" style="font-size:12.5px; margin-top:4px;">研发期 (2016~2024): CAGR ${{fmtPct(e.cagr)}} · MaxDD ${{fmtPct(e.max_drawdown)}} · Sharpe ${{fmtNum(e.sharpe)}} · Calmar ${{fmtNum(e.calmar)}}</div>
+              <h2 style="margin:0;">
+                <span style="color:var(--accent);font-size:14px;">${{isOpen ? '▼' : '▶'}}</span>
+                ${{esc(e.candidate_id)}} — ${{esc(e.title)}}
+              </h2>
+              <div class="muted" style="font-size:12.5px; margin-top:4px;">${{compactMetrics}}</div>
             </div>
-            <span class="badge ${{verdict.cls}}">${{verdict.text}}</span>
+            <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap;" onclick="event.stopPropagation();">
+              ${{promoBadgeHtml(latestDec)}}
+              <span class="badge ${{verdict.cls}}">${{verdict.text}}</span>
+              <button class="btn sm secondary ${{isOpen ? 'active' : ''}}" onclick="toggleLockboxCard('${{esc(e.candidate_id)}}')">${{isOpen ? '▲ 收起详情' : '▼ 展开完整报告'}}</button>
+            </div>
           </div>
-          <div style="margin-top:10px;">${{modPills(e.strategy_kwargs)}}</div>
-          <p style="font-size:13px; color:#cbd5e1;"><strong>策略逻辑：</strong>${{esc(e.hypothesis)}}</p>
-          ${{!opened ? `
-            <div class="toolbar" style="margin-bottom:0;">
-              ${{LIVE_MODE
-                ? `<button class="btn amber" onclick="triggerLockbox('${{esc(e.candidate_id)}}')">🔓 手动开启保险柜终极盲测 (仅限 1 次)</button>`
-                : `<div class="cmd-box" style="flex:1;margin-top:0;"><span>解锁命令：<code>${{esc(lbCmd)}}</code></span><button class="btn secondary" onclick="copyText('${{esc(lbCmd)}}')">复制</button></div>`
-              }}
-            </div>
-          ` : `
-            <div style="background:#0f172a; border:1px solid ${{verdict.cls==='green'?'var(--green)':(verdict.cls==='amber'?'var(--amber)':'var(--red)')}}; border-radius:10px; padding:16px; margin-top:10px;">
-              <strong style="color:${{verdict.cls==='green'?'var(--green)':(verdict.cls==='amber'?'var(--amber)':'var(--red)')}};">🔒 Lockbox ${{esc(lb.start_date)}} ~ ${{esc(lb.end_date)}} 样本外深度复盘</strong>
-              <p class="muted" style="font-size:12.5px; margin:6px 0 10px;">${{esc(verdict.note)}}</p>
-
-              <div style="display:grid; grid-template-columns:repeat(auto-fit, minmax(175px,1fr)); gap:10px; font-size:13px; margin-bottom:10px;">
-                <div class="kpi" style="padding:10px 12px;"><div class="label">样本外年化 CAGR</div><div class="val" style="font-size:18px;">${{fmtPct(lb.cagr)}}</div><div class="sub">基准 ${{fmtPct(lb.baseline_cagr)}} ${{deltaSpan(lb.cagr_delta, false, true)}}</div></div>
-                <div class="kpi" style="padding:10px 12px;"><div class="label">样本外最大回撤</div><div class="val" style="font-size:18px;">${{fmtPct(lb.max_drawdown)}}</div><div class="sub">基准 ${{fmtPct(lb.baseline_max_drawdown)}} ${{deltaSpan(lb.max_dd_delta, true, true)}}</div></div>
-                <div class="kpi" style="padding:10px 12px;"><div class="label">样本外 Sharpe</div><div class="val" style="font-size:18px;">${{fmtNum(lb.sharpe)}}</div><div class="sub">基准 ${{fmtNum(lb.baseline_sharpe)}} ${{deltaSpan(lb.sharpe_delta, false, false)}}</div></div>
-                <div class="kpi" style="padding:10px 12px;"><div class="label">样本外 Calmar</div><div class="val" style="font-size:18px;">${{fmtNum(lb.calmar)}}</div><div class="sub">基准 ${{fmtNum(lb.baseline_calmar)}} ${{deltaSpan(lb.calmar_delta, false, false)}}</div></div>
-              </div>
-
-              <h3>🔍 为什么样本外会跑赢 / 跑输基准？（自动定位分歧波段与触发信号）</h3>
-              ${{renderDivergenceTable(lb.divergence_episodes)}}
-
-              ${{renderFullVisualSuite(lbChartKey, lb, false)}}
-
-              <h3>🌍 样本外宏观环境归因</h3>
-              ${{renderMacroRegimeTable(lb.macro_regime_summary)}}
-
-              ${{LIVE_MODE ? `
-                <div class="toolbar" style="margin-top:16px; margin-bottom:0; padding-top:12px; border-top:1px solid var(--border);">
-                  <input type="text" id="decNote_${{esc(e.candidate_id)}}" placeholder="输入你的上线审批备注（如：批准挂模拟盘观察 1 个月 / 暂缓待优化）" style="max-width:440px;" />
-                  <button class="btn success" onclick="recordDecision('${{esc(e.candidate_id)}}','SHADOW_APPROVED')">✅ 批准进入影子盘观察</button>
-                  <button class="btn secondary" onclick="recordDecision('${{esc(e.candidate_id)}}','DEFERRED')">⏸️ 暂缓，继续进化</button>
-                  <button class="btn danger" onclick="recordDecision('${{esc(e.candidate_id)}}','REJECTED')">❌ 驳回</button>
+          ${{!isOpen ? "" : `
+            <div style="margin-top:12px; padding-top:12px; border-top:1px solid var(--border);">
+              <div class="muted" style="font-size:12.5px; margin-bottom:8px;">研发期 (2016~2024): CAGR ${{fmtPct(e.cagr)}} · MaxDD ${{fmtPct(e.max_drawdown)}} · Sharpe ${{fmtNum(e.sharpe)}} · Calmar ${{fmtNum(e.calmar)}}</div>
+              <div>${{modPills(e.strategy_kwargs)}}</div>
+              <p style="font-size:13px; color:#cbd5e1;"><strong>策略逻辑：</strong>${{esc(e.hypothesis)}}</p>
+              ${{!opened ? `
+                <div class="toolbar" style="margin-bottom:0;">
+                  ${{LIVE_MODE
+                    ? `<button class="btn amber" onclick="triggerLockbox('${{esc(e.candidate_id)}}')">🔓 手动开启保险柜终极盲测 (仅限 1 次)</button>`
+                    : `<div class="cmd-box" style="flex:1;margin-top:0;"><span>解锁命令：<code>${{esc(lbCmd)}}</code></span><button class="btn secondary" onclick="copyText('${{esc(lbCmd)}}')">复制</button></div>`
+                  }}
                 </div>
-              ` : ""}}
+              ` : `
+                <div style="background:#0f172a; border:1px solid ${{verdict.cls==='green'?'var(--green)':(verdict.cls==='amber'?'var(--amber)':'var(--red)')}}; border-radius:10px; padding:16px; margin-top:10px;">
+                  <strong style="color:${{verdict.cls==='green'?'var(--green)':(verdict.cls==='amber'?'var(--amber)':'var(--red)')}};">🔒 Lockbox ${{esc(lb.start_date)}} ~ ${{esc(lb.end_date)}} 样本外深度复盘</strong>
+                  <p class="muted" style="font-size:12.5px; margin:6px 0 10px;">${{esc(verdict.note)}}</p>
+
+                  <div style="display:grid; grid-template-columns:repeat(auto-fit, minmax(175px,1fr)); gap:10px; font-size:13px; margin-bottom:10px;">
+                    <div class="kpi" style="padding:10px 12px;"><div class="label">样本外年化 CAGR</div><div class="val" style="font-size:18px;">${{fmtPct(lb.cagr)}}</div><div class="sub">基准 ${{fmtPct(lb.baseline_cagr)}} ${{deltaSpan(lb.cagr_delta, false, true)}}</div></div>
+                    <div class="kpi" style="padding:10px 12px;"><div class="label">样本外最大回撤</div><div class="val" style="font-size:18px;">${{fmtPct(lb.max_drawdown)}}</div><div class="sub">基准 ${{fmtPct(lb.baseline_max_drawdown)}} ${{deltaSpan(lb.max_dd_delta, true, true)}}</div></div>
+                    <div class="kpi" style="padding:10px 12px;"><div class="label">样本外 Sharpe</div><div class="val" style="font-size:18px;">${{fmtNum(lb.sharpe)}}</div><div class="sub">基准 ${{fmtNum(lb.baseline_sharpe)}} ${{deltaSpan(lb.sharpe_delta, false, false)}}</div></div>
+                    <div class="kpi" style="padding:10px 12px;"><div class="label">样本外 Calmar</div><div class="val" style="font-size:18px;">${{fmtNum(lb.calmar)}}</div><div class="sub">基准 ${{fmtNum(lb.baseline_calmar)}} ${{deltaSpan(lb.calmar_delta, false, false)}}</div></div>
+                  </div>
+
+                  <h3>🔍 为什么样本外会跑赢 / 跑输基准？（自动定位分歧波段与触发信号）</h3>
+                  ${{renderDivergenceTable(lb.divergence_episodes)}}
+
+                  ${{renderFullVisualSuite(lbChartKey, lb, false)}}
+
+                  <h3>🌍 样本外宏观环境归因</h3>
+                  ${{renderMacroRegimeTable(lb.macro_regime_summary)}}
+
+                  ${{latestDec ? `
+                    <div style="margin-top:12px; padding:10px 12px; border-radius:8px; background:rgba(34,197,94,0.12); border:1px solid rgba(34,197,94,0.4); font-size:12.5px; color:#dcfce7;">
+                      ✅ <strong>当前最新审批决议：</strong>${{promoBadgeHtml(latestDec)}}（时间: ${{esc((latestDec.decided_at || '').slice(0,16))}}${{latestDec.note ? ' · 备注: ' + esc(latestDec.note) : ''}}）。说明：审批决议仅写入审计台账，系统不会自动改动 <code>config/trading/</code> 实盘配置。
+                    </div>
+                  ` : ""}}
+
+                  ${{LIVE_MODE ? `
+                    <div class="toolbar" style="margin-top:14px; margin-bottom:0; padding-top:12px; border-top:1px solid var(--border);">
+                      <input type="text" id="decNote_${{esc(e.candidate_id)}}" placeholder="输入你的上线审批备注（如：批准挂模拟盘观察 1 个月 / 暂缓待优化）" style="max-width:440px;" />
+                      <button class="btn success" onclick="recordDecision('${{esc(e.candidate_id)}}','SHADOW_APPROVED')">✅ 批准进入影子盘观察</button>
+                      <button class="btn secondary" onclick="recordDecision('${{esc(e.candidate_id)}}','DEFERRED')">⏸️ 暂缓，继续进化</button>
+                      <button class="btn danger" onclick="recordDecision('${{esc(e.candidate_id)}}','REJECTED')">❌ 驳回</button>
+                    </div>
+                    <div id="decFeedback_${{esc(e.candidate_id)}}" style="margin-top:6px; font-size:12.5px;"></div>
+                  ` : ""}}
+                </div>
+              `}}
             </div>
           `}}
         </div>
       `;
     }}).join("");
+
+    area.innerHTML = overviewCard + cardsHtml;
   }}
 
   const audits = STATE.lockbox_audits || [];
@@ -1783,10 +1919,25 @@ async function triggerLockbox(candidateId) {{
 
 async function recordDecision(candidateId, decision) {{
   const note = document.getElementById("decNote_" + candidateId)?.value || "";
+  const labelMap = {{
+    "SHADOW_APPROVED": "批准进入影子盘观察",
+    "DEFERRED": "暂缓，继续进化",
+    "REJECTED": "驳回",
+  }};
   try {{
-    await apiPost("/api/promote-decision", {{ candidate_id: candidateId, decision, note }});
+    const res = await apiPost("/api/promote-decision", {{ candidate_id: candidateId, decision, note }});
     await refreshState();
-  }} catch (err) {{ alert(err.message); }}
+    const banner = document.getElementById("jobBanner");
+    if (banner) {{
+      banner.classList.add("show");
+      document.getElementById("jobText").textContent =
+        `✅ 已记录审批决议 (#${{res.decision_id}})：${{candidateId}} → ${{labelMap[decision] || decision}}（已写入下方审批历史表，系统不会自动改动实盘配置）`;
+    }}
+    const fb = document.getElementById("decFeedback_" + candidateId);
+    if (fb) {{
+      fb.innerHTML = `<span style="color:#4ade80;">✅ 已成功保存审批记录 #${{res.decision_id}}：${{labelMap[decision] || decision}}</span>`;
+    }}
+  }} catch (err) {{ alert("审批记录保存失败：" + err.message); }}
 }}
 
 // Tab switching

@@ -299,6 +299,22 @@ def _create_leaps_macro_smartrisk(**kwargs) -> StrategyProtocol:
     return LeapsMacroSmartRiskStrategy(config)
 
 
+def _create_leaps_smartrisk_fast_derisk(**kwargs) -> StrategyProtocol:
+    """RSI Round 02 优胜策略 (r02_p0_fast_derisk): 3-Tier SmartRisk + 不对称冷却期（减仓免冷却，加仓保留5日冷却）。"""
+    merged = {
+        "name": "leaps_smartrisk_fast_derisk",
+        "execution_guard": {
+            "enabled": True,
+            "fast_derisk_bypass_cooldown": True,
+            "rebalance_up_threshold": 0.25,
+            "rebalance_down_threshold": 0.25,
+            "add_cooldown_days": 5,
+        },
+    }
+    merged.update(kwargs)
+    return _create_leaps_macro_smartrisk(**merged)
+
+
 def _create_leaps_short_put_v3(**kwargs) -> StrategyProtocol:
     """LEAPS V3: momentum LEAPS + short put spread overlay on idle cash."""
     from src.strategy.versions.leaps_short_put_v3 import (
@@ -447,6 +463,7 @@ _REGISTRY: dict[str, Any] = {
     # LEAPS SmartRisk (3-tier: panic + bear + vol target)
     "leaps_smartrisk": _create_leaps_smartrisk,
     "leaps_macro_smartrisk": _create_leaps_macro_smartrisk,
+    "leaps_smartrisk_fast_derisk": _create_leaps_smartrisk_fast_derisk,
 
     # LEAPS V3 (LEAPS + short put overlay)
     "leaps_short_put_v3": _create_leaps_short_put_v3,

@@ -377,3 +377,56 @@ def test_p0_p1_execution_guard_fast_derisk_and_slow_add():
     sigs_up = strat.compute_exit_signals(market, portfolio, provider)
     assert sigs_up == []
     assert strat._pending_leaps_topup == 0
+
+
+def test_leaps_smartrisk_fast_derisk_live_registration_and_risk_config():
+    """实盘注册与风控配置验收：leaps_smartrisk_fast_derisk 可被 optrade 直接无参实例化并加载对应 YAML。"""
+    from src.business.trading.config.risk_config import RiskConfig
+
+    strat = StrategyRegistry.create("leaps_smartrisk_fast_derisk")
+    assert isinstance(strat, LeapsMacroSmartRiskStrategy)
+    assert strat.name == "leaps_smartrisk_fast_derisk"
+    assert strat._execution_guard.enabled is True
+    assert strat._execution_guard.fast_derisk_bypass_cooldown is True
+    assert strat._execution_guard.rebalance_up_threshold == 0.25
+    assert strat._execution_guard.rebalance_down_threshold == 0.25
+    assert strat._execution_guard.add_cooldown_days == 5
+    # 所有 Tier 4 宏观/估值模块默认关闭（零额外外部数据源依赖）
+    assert all(not m.enabled for m in strat._modulators)
+
+    rc = RiskConfig.load("leaps_smartrisk_fast_derisk")
+    assert rc.max_order_value_pct == 0.50
+    assert rc.max_margin_utilization == 0.90
+
+
+def test_ibkr_provider_get_macro_data_maps_vix3m_to_cboe_with_yahoo_fallback():
+    """实盘在线数据验收：IBKRProvider 正确将 ^VIX3M 映射到 CBOE，并在 IBKR 无数据时回退 YahooProvider。"""
+    from src.data.providers.ibkr_provider import IBKRProvider
+
+    prov = IBKRProvider.__new__(IBKRProvider)
+    prov._connected = True
+    prov._ib = MagicMock()
+    prov._ensure_connected = MagicMock()
+
+    seen_contracts = []
+
+    def _qualify(contract):
+        seen_contracts.append(contract)
+        return []  # 模拟 Paper 账户未订阅 CBOE VIX3M 历史，触发 Yahoo 兜底
+
+    prov._ib.qualifyContracts.side_effect = _qualify
+
+    dt = date(2026, 11, 27)
+    mock_yahoo = MagicMock()
+    mock_yahoo.get_macro_data.return_value = [
+        MacroData(indicator="^VIX3M", date=dt, value=19.5, close=19.5)
+    ]
+    prov._yahoo_macro_fallback = mock_yahoo
+
+    rows = prov.get_macro_data("^VIX3M", date(2026, 11, 20), dt)
+    assert len(seen_contracts) == 1
+    assert seen_contracts[0].symbol == "VIX3M"
+    assert seen_contracts[0].exchange == "CBOE"
+    assert len(rows) == 1
+    assert rows[0].value == 19.5
+    mock_yahoo.get_macro_data.assert_called_once_with("^VIX3M", date(2026, 11, 20), dt + timedelta(days=1))

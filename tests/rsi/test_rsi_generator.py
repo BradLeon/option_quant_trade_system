@@ -170,3 +170,37 @@ def test_orchestrator_end_to_end_round_updates_memory_and_playbook(tmp_path: Pat
     assert "Round 01 反思总结" in playbook_text
     assert "r01_good_liq" in playbook_text
     assert "r01_bad_val" in playbook_text
+
+
+def test_resolve_default_brain_adapter_supports_gemini_api_key(tmp_path: Path, monkeypatch):
+    from src.rsi.generator import (
+        DEFAULT_GEMINI_MODEL,
+        DiagnosticGuidedBrainAdapter,
+        GEMINI_OPENAI_BASE_URL,
+        OpenAICompatibleBrainAdapter,
+        resolve_default_brain_adapter,
+    )
+
+    # 隔离项目根目录 .env，避免用户本机自定义 GEMINI_MODEL/KEY 影响单元测试
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("RSI_LLM_API_KEY", raising=False)
+    monkeypatch.delenv("RSI_LLM_BASE_URL", raising=False)
+    monkeypatch.delenv("RSI_LLM_MODEL", raising=False)
+    monkeypatch.setenv("RSI_BRAIN_MODE", "auto")
+
+    # 占位符不应触发联网，应安全回退离线启发式大脑
+    monkeypatch.setenv("GEMINI_API_KEY", "your-gemini-api-key")
+    assert isinstance(resolve_default_brain_adapter(), DiagnosticGuidedBrainAdapter)
+
+    # 真实 Key 自动切换到 Google AI Studio OpenAI 兼容端点
+    monkeypatch.setenv("GEMINI_API_KEY", "AIzaSyFakeTestKey123456")
+    monkeypatch.delenv("GEMINI_BASE_URL", raising=False)
+    monkeypatch.delenv("GEMINI_MODEL", raising=False)
+    adp = resolve_default_brain_adapter()
+    assert isinstance(adp, OpenAICompatibleBrainAdapter)
+    assert adp._base_url == GEMINI_OPENAI_BASE_URL
+    assert adp._model == DEFAULT_GEMINI_MODEL
+
+    # RSI_BRAIN_MODE=heuristic 可随时强制切回离线模式
+    monkeypatch.setenv("RSI_BRAIN_MODE", "heuristic")
+    assert isinstance(resolve_default_brain_adapter(), DiagnosticGuidedBrainAdapter)
