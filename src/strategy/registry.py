@@ -288,7 +288,10 @@ def get_macro_smartrisk_block_fields() -> dict[str, list[str]]:
         LiquidityModulatorConfig,
         ValuationModulatorConfig,
     )
-    from src.strategy.versions.leaps_macro_smartrisk import ExecutionGuardConfig
+    from src.strategy.versions.leaps_macro_smartrisk import (
+        ExecutionGuardConfig,
+        SafeHavenSweepConfig,
+    )
 
     return {
         "liquidity": [f.name for f in fields(LiquidityModulatorConfig)],
@@ -296,6 +299,7 @@ def get_macro_smartrisk_block_fields() -> dict[str, list[str]]:
         "erp": [f.name for f in fields(ERPModulatorConfig)],
         "forward_bond": [f.name for f in fields(BondPricingModulatorConfig)],
         "execution_guard": [f.name for f in fields(ExecutionGuardConfig)],
+        "safe_haven_sweep": [f.name for f in fields(SafeHavenSweepConfig)],
     }
 
 
@@ -309,7 +313,10 @@ def normalize_macro_smartrisk_kwargs(raw_kwargs: dict[str, Any]) -> dict[str, An
         LiquidityModulatorConfig,
         ValuationModulatorConfig,
     )
-    from src.strategy.versions.leaps_macro_smartrisk import ExecutionGuardConfig
+    from src.strategy.versions.leaps_macro_smartrisk import (
+        ExecutionGuardConfig,
+        SafeHavenSweepConfig,
+    )
     from src.strategy.versions.leaps_smartrisk import BearLimiterConfig, PanicBreakerConfig
 
     block_cls_map = {
@@ -318,6 +325,7 @@ def normalize_macro_smartrisk_kwargs(raw_kwargs: dict[str, Any]) -> dict[str, An
         "erp": ERPModulatorConfig,
         "forward_bond": BondPricingModulatorConfig,
         "execution_guard": ExecutionGuardConfig,
+        "safe_haven_sweep": SafeHavenSweepConfig,
         "panic": PanicBreakerConfig,
         "bear": BearLimiterConfig,
     }
@@ -355,6 +363,7 @@ def _create_leaps_macro_smartrisk(**kwargs) -> StrategyProtocol:
         ExecutionGuardConfig,
         LeapsMacroSmartRiskConfig,
         LeapsMacroSmartRiskStrategy,
+        SafeHavenSweepConfig,
     )
     from src.strategy.versions.leaps_smartrisk import (
         BearLimiterConfig,
@@ -368,6 +377,7 @@ def _create_leaps_macro_smartrisk(**kwargs) -> StrategyProtocol:
         ("erp", ERPModulatorConfig),
         ("forward_bond", BondPricingModulatorConfig),
         ("execution_guard", ExecutionGuardConfig),
+        ("safe_haven_sweep", SafeHavenSweepConfig),
         ("panic", PanicBreakerConfig),
         ("bear", BearLimiterConfig),
     ):
@@ -423,7 +433,10 @@ def _create_leaps_smartrisk_real_rate(**kwargs) -> StrategyProtocol:
         LiquidityModulatorConfig,
         ValuationModulatorConfig,
     )
-    from src.strategy.versions.leaps_macro_smartrisk import ExecutionGuardConfig
+    from src.strategy.versions.leaps_macro_smartrisk import (
+        ExecutionGuardConfig,
+        SafeHavenSweepConfig,
+    )
     from src.strategy.versions.leaps_smartrisk import (
         BearLimiterConfig,
         PanicBreakerConfig,
@@ -433,10 +446,11 @@ def _create_leaps_smartrisk_real_rate(**kwargs) -> StrategyProtocol:
         LeapsSmartRiskRealRateStrategy,
     )
 
-    cfg_kwargs = dict(kwargs)
+    cfg_kwargs = normalize_macro_smartrisk_kwargs(dict(kwargs))
     for key, cls in (
         ("execution_guard", ExecutionGuardConfig),
         ("forward_bond", BondPricingModulatorConfig),
+        ("safe_haven_sweep", SafeHavenSweepConfig),
         ("liquidity", LiquidityModulatorConfig),
         ("valuation", ValuationModulatorConfig),
         ("erp", ERPModulatorConfig),
@@ -449,6 +463,46 @@ def _create_leaps_smartrisk_real_rate(**kwargs) -> StrategyProtocol:
     cfg_kwargs.setdefault("name", "leaps_smartrisk_real_rate")
     config = LeapsSmartRiskRealRateConfig(**cfg_kwargs)
     return LeapsSmartRiskRealRateStrategy(config)
+
+
+def _create_leaps_smartrisk_allweather(**kwargs) -> StrategyProtocol:
+    """RSI Round 08 优胜策略 (r08_clean_gld_xle_uup_top1_bud25): QQQ LEAPS 实际利率版 + 25% 独立全天候 3 资产 Top-1。"""
+    from src.strategy.signals.macro_valuation import (
+        BondPricingModulatorConfig,
+        ERPModulatorConfig,
+        LiquidityModulatorConfig,
+        ValuationModulatorConfig,
+    )
+    from src.strategy.versions.leaps_macro_smartrisk import (
+        ExecutionGuardConfig,
+        SafeHavenSweepConfig,
+    )
+    from src.strategy.versions.leaps_smartrisk import (
+        BearLimiterConfig,
+        PanicBreakerConfig,
+    )
+    from src.strategy.versions.leaps_smartrisk_allweather import (
+        LeapsSmartRiskAllWeatherConfig,
+        LeapsSmartRiskAllWeatherStrategy,
+    )
+
+    cfg_kwargs = normalize_macro_smartrisk_kwargs(dict(kwargs))
+    for key, cls in (
+        ("execution_guard", ExecutionGuardConfig),
+        ("forward_bond", BondPricingModulatorConfig),
+        ("safe_haven_sweep", SafeHavenSweepConfig),
+        ("liquidity", LiquidityModulatorConfig),
+        ("valuation", ValuationModulatorConfig),
+        ("erp", ERPModulatorConfig),
+        ("panic", PanicBreakerConfig),
+        ("bear", BearLimiterConfig),
+    ):
+        if key in cfg_kwargs and isinstance(cfg_kwargs[key], dict):
+            cfg_kwargs[key] = cls(**cfg_kwargs[key])
+
+    cfg_kwargs.setdefault("name", "leaps_smartrisk_allweather")
+    config = LeapsSmartRiskAllWeatherConfig(**cfg_kwargs)
+    return LeapsSmartRiskAllWeatherStrategy(config)
 
 
 def _create_leaps_short_put_v3(**kwargs) -> StrategyProtocol:
@@ -645,6 +699,7 @@ _REGISTRY: dict[str, Any] = {
     "leaps_macro_smartrisk": _create_leaps_macro_smartrisk,
     "leaps_smartrisk_fast_derisk": _create_leaps_smartrisk_fast_derisk,
     "leaps_smartrisk_real_rate": _create_leaps_smartrisk_real_rate,
+    "leaps_smartrisk_allweather": _create_leaps_smartrisk_allweather,
 
     # LEAPS V3 (LEAPS + short put overlay)
     "leaps_short_put_v3": _create_leaps_short_put_v3,

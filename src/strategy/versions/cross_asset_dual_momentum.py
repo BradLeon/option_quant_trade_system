@@ -27,7 +27,6 @@ from src.strategy.models import (
     SignalType,
 )
 from src.strategy.protocol import BacktestStrategy
-from src.strategy.signals.cross_asset import CrossAssetConfig, CrossAssetSignalComputer
 
 logger = logging.getLogger(__name__)
 
@@ -52,7 +51,7 @@ class CrossAssetDualMomentumConfig:
     vol_lookback: int = 60
     rebalance_frequency: int = 21       # ~月度调仓（交易日）
     drift_threshold: float = 0.05
-    capital_allocation: float = 0.98
+    capital_allocation: float = 0.94    # 预留 6% 现金缓冲，满足 AccountRiskGuard >= 5% 现金底线
     min_trade_pct: float = 0.02
 
     # TODO(探索留白):
@@ -66,13 +65,6 @@ class CrossAssetDualMomentumStrategy(BacktestStrategy):
     def __init__(self, config: CrossAssetDualMomentumConfig | None = None) -> None:
         super().__init__()
         self._config = config or CrossAssetDualMomentumConfig()
-        self._cross_asset = CrossAssetSignalComputer(
-            CrossAssetConfig(
-                sma_period=self._config.trend_sma_period,
-                vol_lookback=self._config.vol_lookback,
-                use_inverse_vol=self._config.use_inverse_vol,
-            )
-        )
         self._last_rebalance_day: int = 0
         self._target_weights: dict[str, float] = {}
 
@@ -86,31 +78,37 @@ class CrossAssetDualMomentumStrategy(BacktestStrategy):
     def _compute_target_weights(self, market: MarketSnapshot, data_provider: Any) -> dict[str, float]:
         """计算当期目标权重（绝对趋势过滤 → 相对动量 Top-K → 波动率倒数定权 → 剩余归集 SHV）。"""
         cfg = self._config
-        # 1) 绝对趋势与波动率评估
-        base_weights = {sym: 1.0 / max(1, len(cfg.universe)) for sym in cfg.universe}
-        ca_res = self._cross_asset.compute(
-            market=market,
-            data_provider=data_provider,
-            base_weights=base_weights,
-            cash_symbol=cfg.cash_symbol,
-            use_trend_filter=True,
-        )
-        assets_info = ca_res.get("assets") or {}
+        need = max(cfg.trend_sma_period, cfg.momentum_lookback + 1, cfg.vol_lookback + 1)
 
-        # 2) 对通过绝对趋势的资产按中期收益率排名（TODO: 可替换为多周期 / 风险调整动量）
+        # 对通过绝对趋势 (close > SMA & mom_ret > 0) 的资产按中期收益率排名
         qualified: list[tuple[str, float, float]] = []
         for sym in cfg.universe:
-            info = assets_info.get(sym) or {}
-            if not info.get("above_sma"):
+            closes = self._fetch_recent_closes(data_provider, sym, market.date, need)
+            if len(closes) < need:
                 continue
-            closes = self._fetch_recent_closes(data_provider, sym, market.date, cfg.momentum_lookback + 10)
-            if len(closes) < cfg.momentum_lookback + 1 or closes[-1 - cfg.momentum_lookback] <= 0:
+            now_px = closes[-1]
+            sma = sum(closes[-cfg.trend_sma_period :]) / float(cfg.trend_sma_period)
+            if now_px <= sma:
                 continue
-            mom_ret = closes[-1] / closes[-1 - cfg.momentum_lookback] - 1.0
+            past_px = closes[-1 - cfg.momentum_lookback]
+            if past_px <= 0:
+                continue
+            mom_ret = now_px / past_px - 1.0
             if mom_ret <= 0:
                 continue
-            vol = float(info.get("vol") or 0.15)
-            qualified.append((sym, mom_ret, max(vol, 0.05)))
+
+            rets = [
+                closes[i] / closes[i - 1] - 1.0
+                for i in range(len(closes) - cfg.vol_lookback, len(closes))
+                if closes[i - 1] > 0
+            ]
+            if len(rets) >= 10:
+                mean_r = sum(rets) / len(rets)
+                var_r = sum((r - mean_r) ** 2 for r in rets) / max(1, len(rets) - 1)
+                vol = max(math.sqrt(var_r) * math.sqrt(252.0), 0.05)
+            else:
+                vol = 0.15
+            qualified.append((sym, mom_ret, vol))
 
         qualified.sort(key=lambda x: x[1], reverse=True)
         selected = qualified[: cfg.top_k]

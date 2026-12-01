@@ -209,6 +209,30 @@ def _perturb_strategy_kwargs(kwargs: dict[str, Any], factor: float) -> dict[str,
             if k in fb and fb[k] is not None:
                 fb[k] = round(float(fb[k]) * factor, 4)
 
+    # 闲置资金跨资产/CTA 轮动插槽 ±15% 高原扰动
+    sh = out.get("safe_haven_sweep")
+    if isinstance(sh, dict) and sh.get("enabled"):
+        if "dedicated_budget_pct" in sh and sh["dedicated_budget_pct"] is not None:
+            sh["dedicated_budget_pct"] = round(min(0.60, max(0.10, float(sh["dedicated_budget_pct"]) * factor)), 4)
+        if "max_idle_allocation" in sh and sh["max_idle_allocation"] is not None:
+            sh["max_idle_allocation"] = round(min(0.90, max(0.15, float(sh["max_idle_allocation"]) * factor)), 4)
+        if "target_vol" in sh and sh["target_vol"] is not None:
+            sh["target_vol"] = round(min(0.35, max(0.04, float(sh["target_vol"]) * factor)), 4)
+        if "momentum_lookback" in sh and sh["momentum_lookback"] is not None:
+            sh["momentum_lookback"] = max(15, int(round(float(sh["momentum_lookback"]) * factor)))
+        if "trend_sma_period" in sh and sh["trend_sma_period"] is not None:
+            sh["trend_sma_period"] = max(40, int(round(float(sh["trend_sma_period"]) * factor)))
+
+    # 兼容多资产 / 行业轮动 / CTA 等扁平参数策略的 ±15% 高原扰动
+    for flat_int_key, min_v in (
+        ("momentum_lookback", 10),
+        ("trend_sma_period", 30),
+        ("vol_lookback", 15),
+        ("rebalance_frequency", 5),
+    ):
+        if flat_int_key in out and isinstance(out[flat_int_key], (int, float)):
+            out[flat_int_key] = max(min_v, int(round(float(out[flat_int_key]) * factor)))
+
     return out
 
 
@@ -236,18 +260,43 @@ class AntiOverfitGatekeeper:
         violations: list[str] = []
         kw = spec.strategy_kwargs or {}
 
-        active_mods: list[str] = []
-        for mod_key in ("liquidity", "valuation", "erp", "forward_bond", "execution_guard"):
-            cfg = kw.get(mod_key)
-            if isinstance(cfg, dict) and cfg.get("enabled"):
-                active_mods.append(mod_key)
+        is_multi_engine_family = spec.strategy_version in (
+            "cross_asset_dual_momentum",
+            "sector_rotation_momentum",
+            "cta_tsmom_trend",
+            "vrp_income_engine",
+        )
 
-        if len(active_mods) == 0:
-            violations.append("未启用任何宏观、估值或风控执行调节器（无实际改动）")
-        if len(active_mods) > self._cfg.max_active_modulators:
-            violations.append(
-                f"同时启用了 {len(active_mods)} 个调节器（上限 {self._cfg.max_active_modulators}，防止过度复杂）"
-            )
+        active_mods: list[str] = []
+        if is_multi_engine_family:
+            active_mods.append(spec.strategy_version)
+            allowed_mom_lb = {21, 42, 63, 126, 189, 252}
+            allowed_sma = {50, 100, 150, 200}
+            allowed_vol_lb = {20, 40, 60, 63, 120}
+            allowed_rebal = {5, 10, 21, 42, 63}
+            allowed_top_k = {1, 2, 3, 4}
+            if "momentum_lookback" in kw and kw["momentum_lookback"] not in allowed_mom_lb:
+                violations.append(f"momentum_lookback={kw['momentum_lookback']} 不在标准网格 {sorted(allowed_mom_lb)}")
+            if "trend_sma_period" in kw and kw["trend_sma_period"] not in allowed_sma:
+                violations.append(f"trend_sma_period={kw['trend_sma_period']} 不在标准网格 {sorted(allowed_sma)}")
+            if "vol_lookback" in kw and kw["vol_lookback"] not in allowed_vol_lb:
+                violations.append(f"vol_lookback={kw['vol_lookback']} 不在标准网格 {sorted(allowed_vol_lb)}")
+            if "rebalance_frequency" in kw and kw["rebalance_frequency"] not in allowed_rebal:
+                violations.append(f"rebalance_frequency={kw['rebalance_frequency']} 不在标准网格 {sorted(allowed_rebal)}")
+            if "top_k" in kw and kw["top_k"] not in allowed_top_k:
+                violations.append(f"top_k={kw['top_k']} 不在标准网格 {sorted(allowed_top_k)}")
+        else:
+            for mod_key in ("liquidity", "valuation", "erp", "forward_bond", "execution_guard", "safe_haven_sweep"):
+                cfg = kw.get(mod_key)
+                if isinstance(cfg, dict) and cfg.get("enabled"):
+                    active_mods.append(mod_key)
+
+            if len(active_mods) == 0:
+                violations.append("未启用任何宏观、估值或风控执行调节器（无实际改动）")
+            if len(active_mods) > self._cfg.max_active_modulators:
+                violations.append(
+                    f"同时启用了 {len(active_mods)} 个调节器（上限 {self._cfg.max_active_modulators}，防止过度复杂）"
+                )
 
         # 离散标准网格校验（禁魔数）
         liq = kw.get("liquidity")

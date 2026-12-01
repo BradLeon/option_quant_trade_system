@@ -633,3 +633,68 @@ def test_live_strategy_context_snapshot_and_feishu_card_explain_decisions():
     assert "DFII10=2.30%" in card_text
     assert "P0 快速减仓(免冷却)" in card_text
     assert "Tier4压仓 2.50x→**2.00x**" in card_text
+
+
+def test_leaps_smartrisk_allweather_live_registration_symbols_and_risk_config():
+    """Round 08 优胜策略实盘验收：leaps_smartrisk_allweather 注册、风控 YAML、自动标的追加与飞书展示。"""
+    from types import SimpleNamespace
+
+    from src.business.notification.formatters.strategy_formatter import StrategyFormatter
+    from src.business.trading.config.risk_config import RiskConfig
+    from src.business.trading.live_executor import LiveExecutionResult, LiveStrategyExecutor
+    from src.strategy.execution_log import ExecutionLog
+    from src.strategy.versions.leaps_smartrisk_allweather import LeapsSmartRiskAllWeatherStrategy
+
+    strat = StrategyRegistry.create("leaps_smartrisk_allweather")
+    assert isinstance(strat, LeapsSmartRiskAllWeatherStrategy)
+    assert strat.name == "leaps_smartrisk_allweather"
+    assert strat._execution_guard.fast_derisk_bypass_cooldown is True
+    assert strat._macro_cfg.forward_bond.use_real_rate is True
+    sh = strat._safe_haven
+    assert sh.enabled is True
+    assert sh.mode == "cross_asset"
+    assert sh.resolved_universe() == ["GLD", "XLE", "UUP"]
+    assert sh.dedicated_budget_pct == 0.25
+    assert sh.top_k == 1
+    assert sh.rebalance_frequency == 21
+    assert sh.min_trade_pct == 0.08
+
+    rc = RiskConfig.load("leaps_smartrisk_allweather")
+    assert rc.max_order_value_pct == 0.50
+    assert rc.daily_max_total_value_pct == 80.0
+
+    # LiveStrategyExecutor 传 ["-S QQQ"] 时应自动追加 SHV + GLD/XLE/UUP
+    exec_obj = LiveStrategyExecutor(
+        strategy=strat,
+        data_provider=MagicMock(),
+        account_aggregator=MagicMock(),
+        trading_pipeline=MagicMock(),
+        symbols=["QQQ"],
+    )
+    for expected_sym in ("QQQ", "SHV", "GLD", "XLE", "UUP"):
+        assert expected_sym in exec_obj._symbols
+
+    # 飞书卡片应包含全天候稳健层信息
+    from datetime import datetime
+    res = LiveExecutionResult(
+        timestamp=datetime(2026, 12, 1, 23, 0, 0),
+        signals_generated=0,
+        signals_after_risk=0,
+        orders_planned=0,
+        market_snapshot=MarketSnapshot(date=date(2026, 12, 1), prices={"QQQ": 640.0}, vix=18.0),
+        portfolio_state=SimpleNamespace(nlv=1_000_000.0, cash=100_000.0, margin_used=0.0, position_count=0, positions=[]),
+        trace=ExecutionLog(),
+        strategy_context={
+            "decision_summary": "维持持仓",
+            "safe_haven_sweep": {
+                "mode": "cross_asset",
+                "budget_pct": 0.25,
+                "weights": {"GLD": 1.0},
+                "rebalance_due": True,
+            },
+        },
+    )
+    card = StrategyFormatter().format_strategy_result(res, "leaps_smartrisk_allweather", ["QQQ"], "paper", dry_run=True)
+    card_text = "\n".join(str(el) for el in card["elements"])
+    assert "全天候稳健层" in card_text
+    assert "GLD:100%" in card_text

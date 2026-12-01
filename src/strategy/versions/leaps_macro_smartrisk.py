@@ -14,10 +14,21 @@ Registry 名称: "leaps_macro_smartrisk"
 from __future__ import annotations
 
 import logging
-from dataclasses import dataclass, field
-from typing import Any
+import math
+from dataclasses import dataclass, field, replace
+from datetime import timedelta
+from typing import Any, Literal
 
-from src.strategy.models import MarketSnapshot
+from src.data.models.stock import KlineType
+from src.strategy.models import (
+    AlertType,
+    Instrument,
+    InstrumentType,
+    MarketSnapshot,
+    PortfolioState,
+    Signal,
+    SignalType,
+)
 from src.strategy.signals.macro_valuation import (
     BondPricingModulator,
     BondPricingModulatorConfig,
@@ -56,6 +67,44 @@ class ExecutionGuardConfig:
 
 
 @dataclass
+class SafeHavenSweepConfig:
+    """闲置资金动态避险 / CTA 轮动插槽（方式 B：与 QQQ LEAPS 融合，升级死板的纯 SHV 现金管理）。
+
+    核心原理：
+    - QQQ LEAPS 永远享有资金第一优先级（开仓/加仓时自动优先卖出避险 ETF 腾出资金）；
+    - 当 QQQ LEAPS 未占满账户现金（尤其在 2022 熊市/降仓期或高波震荡期），不再把闲置资金全停在 SHV，
+      而是自动按以下两种已通过 1x 体检的正交范式之一进行动态配置：
+      1) mode="cross_asset"（方向 1）：非美股大类双动量（GLD/TLT/XLE/DBC/UUP），绝对趋势 + 相对动量 Top-K + 波动率倒数定权；
+      2) mode="cta_tsmom"（方向 4）：跨市场非股时间序列动量（TLT/GLD/DBC/UUP/USO），多周期（21/63/126/252日）趋势 + 目标波动率定权；
+    - 无上升趋势时自动退回 SHV/现金，并硬保留 >= 8% 现金缓冲满足 AccountRiskGuard 底线。
+    """
+
+    enabled: bool = False
+    mode: Literal["cross_asset", "cta_tsmom"] = "cross_asset"
+    universe: list[str] = field(default_factory=list)   # 留空时按 mode 自动选非股正交池
+    max_idle_allocation: float = 0.70                   # 非独立预算模式：闲置资金投入比例上限
+    dedicated_budget_pct: float | None = None           # 独立预算占比（如 0.30 = 固定给稳健层 30% NLV 独立槽位，大幅降低与 QQQ 互抢导致的换手）
+    only_when_qqq_defensive: bool = False               # True=仅当 QQQ target_pct < 1.5 时激活；False=全天候激活
+    # 方向 1 (cross_asset) 参数
+    momentum_lookback: int = 126
+    trend_sma_period: int = 200
+    top_k: int = 2
+    vol_lookback: int = 60
+    # 方向 4 (cta_tsmom) 参数
+    target_vol: float = 0.20
+    # 调仓频率与死区（交易日）
+    rebalance_frequency: int = 21
+    min_trade_pct: float = 0.06                         # 偏离超过账户 NLV 6% 才调仓，过滤琐碎小单
+
+    def resolved_universe(self) -> list[str]:
+        if self.universe:
+            return [str(s).upper() for s in self.universe]
+        if self.mode == "cta_tsmom":
+            return ["GLD", "TLT", "UUP"]
+        return ["GLD", "XLE", "UUP"]
+
+
+@dataclass
 class LeapsMacroSmartRiskConfig(LeapsSmartRiskConfig):
     """LEAPS + Macro SmartRisk 配置（兼容 LeapsSmartRiskConfig 全量字段）"""
 
@@ -70,14 +119,21 @@ class LeapsMacroSmartRiskConfig(LeapsSmartRiskConfig):
     # 执行层不对称风控积木（默认关闭，保证与基线 100% 等价）
     execution_guard: ExecutionGuardConfig = field(default_factory=ExecutionGuardConfig)
 
+    # 闲置资金跨资产 / CTA 轮动插槽（默认关闭，保证与基线 100% 等价）
+    safe_haven_sweep: SafeHavenSweepConfig = field(default_factory=SafeHavenSweepConfig)
+
 
 class LeapsMacroSmartRiskStrategy(LeapsSmartRiskStrategy):
-    """在 LEAPS SmartRisk 3-Tier 基础上扩展 Tier 4 宏观估值、债市前瞻定价与执行层不对称风控插槽。"""
+    """在 LEAPS SmartRisk 3-Tier 基础上扩展 Tier 4 宏观估值、债市前瞻定价、执行护栏与闲置资金轮动插槽。"""
 
     def __init__(self, config: LeapsMacroSmartRiskConfig | None = None) -> None:
         macro_cfg = config or LeapsMacroSmartRiskConfig()
         self._macro_cfg = macro_cfg
         self._execution_guard = macro_cfg.execution_guard
+        self._safe_haven = macro_cfg.safe_haven_sweep
+        self._sh_last_rebalance_day: int = 0
+        self._sh_last_rebalance_date: Any = None
+        self._sh_was_defensive: bool = False
         self._live_context_mode: bool = False
         self._modulators: list[ExposureModulator] = [
             LiquidityModulator(macro_cfg.liquidity),
@@ -86,6 +142,382 @@ class LeapsMacroSmartRiskStrategy(LeapsSmartRiskStrategy):
             BondPricingModulator(macro_cfg.forward_bond),
         ]
         super().__init__(macro_cfg)
+
+    def generate_signals(
+        self, market: MarketSnapshot, portfolio: PortfolioState, data_provider: Any
+    ) -> list[Signal]:
+        """若启用 safe_haven_sweep，隔离避险 ETF 持仓以免干扰 QQQ LEAPS 逻辑，并在 LEAPS 后动态配置闲置资金。"""
+        sh_cfg = self._safe_haven
+        if not sh_cfg.enabled:
+            return super().generate_signals(market, portfolio, data_provider)
+
+        sh_universe = sh_cfg.resolved_universe()
+        sh_set = set(sh_universe)
+        sh_positions = [
+            p for p in portfolio.get_stock_positions()
+            if p.instrument.symbol.upper() in sh_set and p.quantity > 0
+        ]
+        core_positions = [
+            p for p in portfolio.positions
+            if not (p.instrument.is_stock and p.instrument.symbol.upper() in sh_set)
+        ]
+        sh_mv = sum(
+            p.quantity * market.get_price_or_zero(p.instrument.symbol)
+            for p in sh_positions
+            if market.get_price_or_zero(p.instrument.symbol) > 0
+        )
+
+        # 构造隔离后的组合与市场视图供 QQQ LEAPS 核心策略使用（隐藏避险 ETF，防止核心引擎误对 GLD/DBC 开 LEAPS）
+        core_prices = {k: v for k, v in market.prices.items() if k.upper() not in sh_set}
+        core_market = replace(market, prices=core_prices)
+        core_portfolio = replace(portfolio, positions=core_positions)
+        core_signals = super().generate_signals(core_market, core_portfolio, data_provider)
+
+        # 拆分核心信号（LEAPS 退出 / SHV 退出 / LEAPS 入场 / SHV 入场）
+        core_exits = [
+            s for s in core_signals
+            if s.type == SignalType.EXIT and not s.metadata.get("is_cash_equivalent")
+        ]
+        shv_exits = [
+            s for s in core_signals
+            if s.type == SignalType.EXIT and s.metadata.get("is_cash_equivalent")
+        ]
+        core_entries = [
+            s for s in core_signals
+            if s.type == SignalType.ENTRY and not s.metadata.get("is_cash_equivalent")
+        ]
+        shv_entries = [
+            s for s in core_signals
+            if s.type == SignalType.ENTRY and s.metadata.get("is_cash_equivalent")
+        ]
+
+        nlv = portfolio.nlv
+        if nlv <= 0:
+            return core_signals
+
+        # 计算 LEAPS 当日净资金需求（优先由现金 + SHV + 避险 ETF 腾挪满足）
+        leaps_cash_needed = 0.0
+        for s in core_entries:
+            px = s.quote_price or market.get_price_or_zero(s.instrument.underlying)
+            if px > 0:
+                leaps_cash_needed += abs(s.target_quantity) * px * s.instrument.lot_size
+
+        shv_pos = next(
+            (p for p in core_positions if p.instrument.is_stock and p.is_cash_equivalent),
+            None,
+        )
+        shv_px = market.get_price_or_zero(shv_pos.instrument.symbol) if shv_pos else 0.0
+        shv_mv = (shv_pos.quantity * shv_px) if (shv_pos and shv_px > 0) else 0.0
+        shv_sell_already = sum(
+            abs(s.target_quantity) * shv_px for s in shv_exits if shv_px > 0
+        )
+        free_cash_before_sh = portfolio.cash + shv_sell_already
+
+        sh_exits: list[Signal] = []
+        sh_entries: list[Signal] = []
+        extra_shv_exits: list[Signal] = []
+
+        # 1) 仅当 QQQ LEAPS 当日确有买入需求（leaps_cash_needed > 0）且现金+SHV全部用完仍不足时，才按比例卖出避险 ETF 让路
+        #    注意：严禁在 leaps_cash_needed == 0 时因 SHV 将现金扫至 5% 而每日误触发 0.06*nlv 缺口，造成日频碎单失血！
+        if leaps_cash_needed > 0:
+            shortfall = leaps_cash_needed + 0.055 * nlv - free_cash_before_sh
+            if shortfall > 0 and shv_pos and shv_px > 0:
+                rem_shv_qty = shv_pos.quantity - sum(abs(s.target_quantity) for s in shv_exits)
+                if rem_shv_qty > 0:
+                    extra_shv_qty = min(rem_shv_qty, int(math.ceil(shortfall / shv_px)))
+                    if extra_shv_qty > 0:
+                        extra_shv_exits.append(
+                            Signal(
+                                type=SignalType.EXIT,
+                                instrument=shv_pos.instrument,
+                                target_quantity=-extra_shv_qty,
+                                reason="SHV extra exit to fund QQQ LEAPS before touching SafeHaven",
+                                position_id=shv_pos.position_id,
+                                priority=8,
+                                metadata={"is_cash_equivalent": True},
+                            )
+                        )
+                        shortfall -= extra_shv_qty * shv_px
+            if shortfall > 0 and sh_mv > 0 and sh_positions:
+                sell_ratio = min(1.0, shortfall / sh_mv)
+                for p in sh_positions:
+                    sell_qty = min(p.quantity, max(1, int(math.ceil(p.quantity * sell_ratio))))
+                    if sell_qty > 0:
+                        sh_exits.append(
+                            Signal(
+                                type=SignalType.EXIT,
+                                instrument=p.instrument,
+                                target_quantity=-sell_qty,
+                                reason=f"SafeHaven fund QQQ LEAPS ({p.instrument.symbol} -{sell_qty})",
+                                position_id=p.position_id,
+                                priority=9,
+                                alert_type=AlertType.REBALANCE,
+                            )
+                        )
+                return core_exits + sh_exits + shv_exits + extra_shv_exits + core_entries + shv_entries
+
+        # 2) 判断是否触发避险/CTA 闲置资金再平衡
+        qqq_detail = self._last_signal_detail or {}
+        qqq_target = float(qqq_detail.get("target_pct", 0.0) or 0.0)
+        is_defensive = qqq_target < 1.5
+
+        need_liquidate_all = sh_cfg.only_when_qqq_defensive and (not is_defensive)
+        regime_flipped = sh_cfg.only_when_qqq_defensive and (is_defensive != self._sh_was_defensive)
+        self._sh_was_defensive = is_defensive
+
+        if need_liquidate_all:
+            for p in sh_positions:
+                sh_exits.append(
+                    Signal(
+                        type=SignalType.EXIT,
+                        instrument=p.instrument,
+                        target_quantity=-p.quantity,
+                        reason=f"SafeHaven exit on QQQ bull ({p.instrument.symbol})",
+                        position_id=p.position_id,
+                        priority=6,
+                        alert_type=AlertType.REBALANCE,
+                    )
+                )
+            return core_exits + sh_exits + shv_exits + core_entries + shv_entries
+
+        sh_busdays: int | None = None
+        if self._sh_last_rebalance_date is not None:
+            try:
+                import numpy as np
+
+                sh_busdays = int(
+                    np.busday_count(
+                        self._sh_last_rebalance_date.isoformat(),
+                        market.date.isoformat(),
+                    )
+                )
+            except Exception:
+                sh_busdays = None
+
+        if sh_busdays is not None:
+            due_rebal = regime_flipped or (sh_busdays >= sh_cfg.rebalance_frequency)
+        else:
+            due_rebal = (
+                self._sh_last_rebalance_day == 0
+                or regime_flipped
+                or (self._trading_day_count - self._sh_last_rebalance_day) >= sh_cfg.rebalance_frequency
+            )
+        if not due_rebal:
+            if self._live_context_mode and isinstance(self._last_signal_detail, dict):
+                held_map = {p.instrument.symbol.upper(): p.quantity for p in sh_positions}
+                self._last_signal_detail["safe_haven_sweep"] = {
+                    "mode": sh_cfg.mode,
+                    "universe": sh_universe,
+                    "budget_pct": sh_cfg.dedicated_budget_pct or sh_cfg.max_idle_allocation,
+                    "held": held_map,
+                    "rebalance_due": False,
+                    "busdays_since_rebalance": sh_busdays,
+                    "rebalance_frequency": sh_cfg.rebalance_frequency,
+                }
+                self.log(
+                    "safe_haven_sweep",
+                    "skip",
+                    mode=sh_cfg.mode,
+                    held=held_map,
+                    busdays_since_rebalance=sh_busdays,
+                    rebalance_frequency=sh_cfg.rebalance_frequency,
+                )
+            return core_exits + shv_exits + extra_shv_exits + core_entries + shv_entries
+
+        # 3) 计算稳健层预算池（独立预算模式按固定 NLV 比例分配，避免随 QQQ 波动天天微调；仍保留 >= 8% 现金缓冲）
+        total_liquid = portfolio.cash + shv_mv + sh_mv - leaps_cash_needed
+        max_safe_liquid = max(0.0, total_liquid - 0.08 * nlv)
+        if sh_cfg.dedicated_budget_pct is not None and sh_cfg.dedicated_budget_pct > 0:
+            deployable_idle = min(max_safe_liquid, nlv * float(sh_cfg.dedicated_budget_pct))
+        else:
+            deployable_idle = max_safe_liquid * sh_cfg.max_idle_allocation
+        target_weights = self._compute_safe_haven_weights(market, data_provider, sh_universe)
+
+        # 生成避险 ETF 卖出（减仓/清仓）与买入信号（严格遵守 min_trade_pct 死区降频）
+        sh_pos_map = {p.instrument.symbol.upper(): p for p in sh_positions}
+        sh_sell_proceeds = 0.0
+        for sym, pos in sh_pos_map.items():
+            px = market.get_price_or_zero(sym)
+            if px <= 0:
+                continue
+            target_val = deployable_idle * target_weights.get(sym, 0.0)
+            curr_val = pos.quantity * px
+            diff_val = curr_val - target_val
+            # 只有完全退出（target_val<=1）或超配偏离达到死区阈值 min_trade_pct 时才卖出
+            if (target_val <= 1.0 and curr_val / nlv >= 0.01) or (diff_val / nlv >= sh_cfg.min_trade_pct):
+                sell_qty = pos.quantity if target_val <= 1.0 else min(pos.quantity, int(math.floor(diff_val / px)))
+                if sell_qty > 0:
+                    sh_exits.append(
+                        Signal(
+                            type=SignalType.EXIT,
+                            instrument=pos.instrument,
+                            target_quantity=-sell_qty,
+                            reason=f"SafeHaven({sh_cfg.mode}) trim {sym} -> {target_weights.get(sym, 0.0):.0%}",
+                            position_id=pos.position_id,
+                            priority=6,
+                            alert_type=AlertType.REBALANCE,
+                        )
+                    )
+                    sh_sell_proceeds += sell_qty * px
+
+        sh_buy_needed = 0.0
+        for sym, w in target_weights.items():
+            if w <= 0:
+                continue
+            px = market.get_price_or_zero(sym)
+            if px <= 0:
+                continue
+            curr_qty = sh_pos_map[sym].quantity if sym in sh_pos_map else 0
+            diff_val = deployable_idle * w - curr_qty * px
+            if diff_val / nlv >= sh_cfg.min_trade_pct:
+                buy_qty = int(math.floor(diff_val / px))
+                if buy_qty > 0:
+                    sh_entries.append(
+                        Signal(
+                            type=SignalType.ENTRY,
+                            instrument=Instrument(type=InstrumentType.STOCK, underlying=sym),
+                            target_quantity=buy_qty,
+                            reason=f"SafeHaven({sh_cfg.mode}) buy {sym} -> {w:.0%} of budget",
+                            quote_price=px,
+                            priority=2,
+                        )
+                    )
+                    sh_buy_needed += buy_qty * px
+
+        # 若买入避险 ETF 需要从 SHV 腾出资金，补发 SHV 卖出并抑制同日 SHV 买入防对倒
+        if sh_buy_needed > 0:
+            cash_after_core = portfolio.cash + shv_sell_already + sh_sell_proceeds - leaps_cash_needed
+            shv_need = sh_buy_needed + 0.07 * nlv - cash_after_core
+            if shv_need > 0 and shv_pos and shv_px > 0:
+                rem_shv_qty = shv_pos.quantity - sum(abs(s.target_quantity) for s in shv_exits)
+                sell_shv_qty = min(rem_shv_qty, int(math.ceil(shv_need / shv_px)))
+                if sell_shv_qty > 0:
+                    extra_shv_exits.append(
+                        Signal(
+                            type=SignalType.EXIT,
+                            instrument=shv_pos.instrument,
+                            target_quantity=-sell_shv_qty,
+                            reason=f"SHV exit to fund SafeHaven({sh_cfg.mode})",
+                            position_id=shv_pos.position_id,
+                            priority=7,
+                            metadata={"is_cash_equivalent": True},
+                        )
+                    )
+            # 当日已有避险 ETF 买入，跳过同日 SHV 买入避免资金争夺
+            shv_entries = []
+
+        self._sh_last_rebalance_day = self._trading_day_count
+        if sh_exits or sh_entries:
+            self._sh_last_rebalance_date = market.date
+        if isinstance(self._last_signal_detail, dict):
+            self._last_signal_detail["safe_haven_sweep"] = {
+                "mode": sh_cfg.mode,
+                "universe": sh_universe,
+                "budget_pct": sh_cfg.dedicated_budget_pct or sh_cfg.max_idle_allocation,
+                "deployable_idle_pct": round(deployable_idle / nlv, 4),
+                "weights": {k: round(v, 4) for k, v in target_weights.items()},
+                "rebalance_due": True,
+                "busdays_since_rebalance": sh_busdays,
+                "rebalance_frequency": sh_cfg.rebalance_frequency,
+            }
+        if self._live_context_mode:
+            self.log(
+                "safe_haven_sweep",
+                "pass" if (sh_exits or sh_entries) else "info",
+                mode=sh_cfg.mode,
+                budget_pct=round(deployable_idle / nlv, 4),
+                target_weights={k: round(v, 3) for k, v in target_weights.items()},
+                orders=len(sh_exits) + len(sh_entries),
+            )
+
+        return core_exits + sh_exits + shv_exits + extra_shv_exits + core_entries + sh_entries + shv_entries
+
+    def _compute_safe_haven_weights(
+        self, market: MarketSnapshot, data_provider: Any, universe: list[str]
+    ) -> dict[str, float]:
+        """按方向 1 (cross_asset) 或方向 4 (cta_tsmom) 计算非股避险资产目标权重（和 <= 1.0）。"""
+        cfg = self._safe_haven
+        if cfg.mode == "cta_tsmom":
+            lookbacks = (21, 63, 126, 252)
+            need = max(max(lookbacks) + 1, cfg.vol_lookback + 1)
+            start = market.date - timedelta(days=int(need * 1.6) + 30)
+            raw: dict[str, float] = {}
+            n_assets = max(1, len(universe))
+            for sym in universe:
+                try:
+                    bars = data_provider.get_history_kline(sym, KlineType.DAY, start, market.date)
+                except Exception:
+                    bars = []
+                closes = [float(b.close) for b in (bars or []) if b.close and b.close > 0]
+                if len(closes) < need:
+                    continue
+                votes = [1.0 if closes[-1] > closes[-1 - lb] else -1.0 for lb in lookbacks if closes[-1 - lb] > 0]
+                if not votes:
+                    continue
+                strength = sum(votes) / float(len(votes))
+                if strength <= 0:
+                    continue
+                rets = [
+                    closes[i] / closes[i - 1] - 1.0
+                    for i in range(len(closes) - cfg.vol_lookback, len(closes))
+                    if closes[i - 1] > 0
+                ]
+                if len(rets) < 10:
+                    continue
+                mean_r = sum(rets) / len(rets)
+                var_r = sum((r - mean_r) ** 2 for r in rets) / max(1, len(rets) - 1)
+                ann_vol = max(math.sqrt(var_r) * math.sqrt(252.0), 0.05)
+                w = min(0.45, strength * (cfg.target_vol / ann_vol) / float(n_assets) * 1.5)
+                if w > 1e-4:
+                    raw[sym] = w
+            gross = sum(raw.values())
+            if gross > 1.0:
+                raw = {k: v / gross for k, v in raw.items()}
+            return raw
+
+        # mode == "cross_asset"（方向 1：绝对趋势 + 相对动量 Top-K + 波动率倒数定权）
+        need = max(cfg.trend_sma_period, cfg.momentum_lookback + 1, cfg.vol_lookback + 1)
+        start = market.date - timedelta(days=int(need * 1.6) + 30)
+        qualified: list[tuple[str, float, float]] = []
+        for sym in universe:
+            try:
+                bars = data_provider.get_history_kline(sym, KlineType.DAY, start, market.date)
+            except Exception:
+                bars = []
+            closes = [float(b.close) for b in (bars or []) if b.close and b.close > 0]
+            if len(closes) < need:
+                continue
+            now_px = closes[-1]
+            sma = sum(closes[-cfg.trend_sma_period :]) / float(cfg.trend_sma_period)
+            if now_px <= sma:
+                continue
+            past_px = closes[-1 - cfg.momentum_lookback]
+            if past_px <= 0:
+                continue
+            mom_ret = now_px / past_px - 1.0
+            if mom_ret <= 0:
+                continue
+            rets = [
+                closes[i] / closes[i - 1] - 1.0
+                for i in range(len(closes) - cfg.vol_lookback, len(closes))
+                if closes[i - 1] > 0
+            ]
+            if len(rets) >= 10:
+                mean_r = sum(rets) / len(rets)
+                var_r = sum((r - mean_r) ** 2 for r in rets) / max(1, len(rets) - 1)
+                vol = max(math.sqrt(var_r) * math.sqrt(252.0), 0.05)
+            else:
+                vol = 0.15
+            qualified.append((sym, mom_ret, vol))
+
+        qualified.sort(key=lambda x: x[1], reverse=True)
+        selected = qualified[: cfg.top_k]
+        if not selected:
+            return {}
+        invest_ratio = len(selected) / float(max(1, cfg.top_k))
+        inv_vols = [1.0 / v for _, _, v in selected]
+        total_iv = sum(inv_vols)
+        return {sym: invest_ratio * (iv / total_iv) for (sym, _, _), iv in zip(selected, inv_vols)}
 
     def _busdays_since_last_rebalance(self, current_date: Any) -> int | None:
         if self._last_rebalance_date is None:

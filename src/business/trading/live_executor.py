@@ -84,6 +84,13 @@ class LiveStrategyExecutor:
             cs_cfg = strategy._cash_sweep_config
             if cs_cfg.enabled and cs_cfg.instrument_symbol not in all_symbols:
                 all_symbols.append(cs_cfg.instrument_symbol)
+        # Auto-add safe-haven / all-weather ETF universe (e.g. GLD/XLE/UUP)
+        if hasattr(strategy, "_safe_haven"):
+            sh_cfg = strategy._safe_haven
+            if getattr(sh_cfg, "enabled", False):
+                for sh_sym in sh_cfg.resolved_universe():
+                    if sh_sym not in all_symbols:
+                        all_symbols.append(sh_sym)
         self._symbols = all_symbols
         self._snapshot_builder = LiveSnapshotBuilder(data_provider, all_symbols)
         self._order_builder = SignalOrderBuilder()
@@ -346,27 +353,31 @@ class LiveStrategyExecutor:
         return result
 
     def _restore_strategy_state(self, market: MarketSnapshot) -> None:
-        """Restore persisted rebalance cooldown date from OrderStore across stateless CLI runs."""
-        if not hasattr(self._strategy, "_last_rebalance_date"):
-            return
-        if getattr(self._strategy, "_last_rebalance_date", None) is not None:
-            return
+        """Restore persisted rebalance cooldown dates from OrderStore across stateless CLI runs."""
         order_store = getattr(self._pipeline, "order_store", None)
         if order_store is None:
             return
         try:
-            recent_records = order_store.get_recent(days=14)
+            recent_records = order_store.get_recent(days=60)
         except Exception:
             return
 
         from src.strategy.cash_sweep import CASH_EQUIVALENT_SYMBOLS
+
+        sh_cfg = getattr(self._strategy, "_safe_haven", None)
+        sh_symbols = (
+            set(sh_cfg.resolved_universe())
+            if (sh_cfg is not None and getattr(sh_cfg, "enabled", False))
+            else set()
+        )
 
         active_statuses = {
             OrderStatus.SUBMITTED,
             OrderStatus.PARTIAL_FILLED,
             OrderStatus.FILLED,
         }
-        latest_date = None
+        latest_core_date = None
+        latest_sh_date = None
         for rec in recent_records:
             ord_req = getattr(rec, "order", None)
             if ord_req is None or ord_req.status not in active_statuses:
@@ -374,12 +385,29 @@ class LiveStrategyExecutor:
             if ord_req.underlying in CASH_EQUIVALENT_SYMBOLS or ord_req.symbol in CASH_EQUIVALENT_SYMBOLS:
                 continue
             ord_date = ord_req.created_at.date() if ord_req.created_at else None
-            if ord_date is not None and ord_date < market.date:
-                if latest_date is None or ord_date > latest_date:
-                    latest_date = ord_date
+            if ord_date is None or ord_date >= market.date:
+                continue
+            sym_u = (ord_req.underlying or ord_req.symbol or "").upper()
+            if sym_u in sh_symbols:
+                if latest_sh_date is None or ord_date > latest_sh_date:
+                    latest_sh_date = ord_date
+            else:
+                if latest_core_date is None or ord_date > latest_core_date:
+                    latest_core_date = ord_date
 
-        if latest_date is not None:
-            self._strategy._last_rebalance_date = latest_date
+        if (
+            hasattr(self._strategy, "_last_rebalance_date")
+            and getattr(self._strategy, "_last_rebalance_date", None) is None
+            and latest_core_date is not None
+        ):
+            self._strategy._last_rebalance_date = latest_core_date
+
+        if (
+            hasattr(self._strategy, "_sh_last_rebalance_date")
+            and getattr(self._strategy, "_sh_last_rebalance_date", None) is None
+            and latest_sh_date is not None
+        ):
+            self._strategy._sh_last_rebalance_date = latest_sh_date
 
     @staticmethod
     def _compute_entry_cash_needed(

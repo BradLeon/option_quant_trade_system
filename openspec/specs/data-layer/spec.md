@@ -323,3 +323,22 @@ TBD - created by archiving change implement-data-layer. Update Purpose after arc
 - **THEN** 合并 FRED API 返回的发布日期与静态 FOMC 日期
 - **AND** 按日期排序返回统一的 `EventCalendar` 对象
 
+### Requirement: Point-in-Time Liquidity and Valuation Series
+
+系统 SHALL 支持获取并存储无未来函数（Point-in-Time）的宏观流动性指标（联邦基准利率、实际利率、期限利差）与指数估值历史序列（`NDX` / `SP500` 的 `PE_TTM`、`PB`、`ROE`、滚动分位数及股权风险溢价 `ERP`），供回测与策略择时模块按历史截面日期查询。
+
+#### Scenario: 获取宏观政策利率与实际利率序列
+- **WHEN** 系统执行宏观流动性数据更新并按历史截面日期 `as_of_date` 查询
+- **THEN** 系统返回包含联邦有效基准利率（`DFF` 或短债代理 `^IRX`）、10年期实际利率（`DFII10`）、10年期美债收益率（`^TNX`）及长短端利差（`T10Y2Y`）的日频记录
+- **AND** 查询结果严格限制在 `as_of_date` 及之前
+
+#### Scenario: 指数历史估值周内动态前向推算防止偷看未来
+- **WHEN** 系统基于蛋卷基金历史估值观测点构建任意交易日 `t` 的日频 `PE_TTM` 与 `PB`
+- **THEN** 系统 MUST 仅引用观测日期不晚于 `t` 的最近一条估值记录并结合截至 `t` 的指数/ETF 收盘价变化前向推算
+- **AND** 严禁引用 `t` 之后的未来观测点做向后插值（若使用季报 EPS 补齐早期预热段，MUST 施加不少于 45 天的披露滞后保护）
+
+#### Scenario: 滚动历史窗口计算估值与 ERP 分位数
+- **WHEN** 系统计算某交易日 `t` 的 `PE_TTM` 分位数与股权风险溢价 `ERP = (1 / PE_TTM) - (TNX / 100)` 分位数
+- **THEN** 系统 MUST 仅基于截至交易日 `t` 的历史滚动窗口（如过去 756 或 1260 个交易日）计算分位排名
+- **AND** 不得引用 `t` 之后的任何未来样本数据
+

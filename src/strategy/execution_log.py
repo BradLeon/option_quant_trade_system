@@ -195,6 +195,7 @@ def _step_title(step: str) -> str:
         "execution_guard": "不对称执行护栏 (P0/P1)",
         "anti_oversell_guard": "防重复卖出护栏",
         "cash_sweep_resync": "现金管理同步",
+        "safe_haven_sweep": "全天候稳健层轮动",
         "risk_guards": "风控过滤",
         "signal_convert": "信号转换",
         "execution": "执行",

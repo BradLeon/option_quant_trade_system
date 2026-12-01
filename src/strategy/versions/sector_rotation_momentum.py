@@ -54,7 +54,7 @@ class SectorRotationConfig:
 
     # 调仓频率与仓位控制
     rebalance_frequency: int = 10       # ~双周调仓（交易日）
-    capital_allocation: float = 0.98
+    capital_allocation: float = 0.94    # 预留 6% 现金缓冲，满足 AccountRiskGuard >= 5% 现金底线
     min_trade_pct: float = 0.02
 
     # TODO(探索留白):

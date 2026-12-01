@@ -92,8 +92,57 @@ class DiagnosticEvaluator:
         self._initial_capital = initial_capital
         self._baseline_strategy = baseline_strategy
         self._lockbox_start = lockbox_start_date
-        # 缓存基准回测结果: (symbol, start_date, end_date) -> raw_run dict
-        self._baseline_cache: dict[tuple[str, date, date], dict[str, Any]] = {}
+        # 缓存基准回测结果: (baseline_strategy, symbol, start_date, end_date) -> raw_run dict
+        self._baseline_cache: dict[tuple[str, str, date, date], dict[str, Any]] = {}
+
+    @staticmethod
+    def _resolve_backtest_symbols(
+        strategy_version: str,
+        strategy_kwargs: dict[str, Any],
+        primary_symbol: str,
+    ) -> list[str]:
+        """为多资产/行业/CTA 策略解析完整交易标的池；单资产 LEAPS 策略保持 [primary_symbol]。"""
+        multi_asset_defaults: dict[str, tuple[str, ...]] = {
+            "cross_asset_dual_momentum": ("QQQ", "GLD", "TLT", "XLE", "DBC", "SHV"),
+            "sector_rotation_momentum": ("SMH", "XLK", "XLE", "XLU", "XLV", "XLP", "XLF", "XLI", "SCHD", "SHV"),
+            "cta_tsmom_trend": ("SPY", "TLT", "GLD", "DBC", "UUP", "USO", "SHV"),
+            "vrp_income_engine": ("QQQ", "SPY", "GLD", "SHV"),
+            "all_weather": ("SPY", "TLT", "GLD", "DBC", "TIP", "HYG", "SHV"),
+        }
+        if strategy_version not in multi_asset_defaults:
+            # 若 LEAPS 策略启用了 safe_haven_sweep（闲置资金跨资产/CTA 轮动），把对应非股 ETF 池一并注入行情
+            sh = strategy_kwargs.get("safe_haven_sweep")
+            if isinstance(sh, dict) and sh.get("enabled"):
+                mode = str(sh.get("mode") or "cross_asset")
+                sh_univ = list(sh.get("universe") or []) or (
+                    ["TLT", "GLD", "DBC", "UUP", "USO"]
+                    if mode == "cta_tsmom"
+                    else ["GLD", "TLT", "XLE", "DBC", "UUP"]
+                )
+                out = [primary_symbol]
+                for s in sh_univ:
+                    sym = str(s).upper()
+                    if sym and sym not in out:
+                        out.append(sym)
+                return out
+            return [primary_symbol]
+
+        raw_list = (
+            list(strategy_kwargs.get("universe") or [])
+            or list(strategy_kwargs.get("sectors") or [])
+            or list(strategy_kwargs.get("underlyings") or [])
+            or list(multi_asset_defaults[strategy_version])
+        )
+        cash_sym = strategy_kwargs.get("cash_symbol") or strategy_kwargs.get("defensive_symbol") or "SHV"
+        symbols: list[str] = []
+        for s in raw_list + [cash_sym]:
+            sym = str(s).upper()
+            # Gate 3 跨标的检验传 primary_symbol="SPY" 时，把权益腿 QQQ 替换为 SPY 做样本外普适性验证
+            if primary_symbol.upper() == "SPY" and sym == "QQQ":
+                sym = "SPY"
+            if sym and sym not in symbols:
+                symbols.append(sym)
+        return symbols
 
     def _run_raw_backtest(
         self,
@@ -104,14 +153,22 @@ class DiagnosticEvaluator:
         start_date: date,
         end_date: date,
     ) -> dict[str, Any]:
+        symbols = self._resolve_backtest_symbols(strategy_version, strategy_kwargs, symbol)
+        run_kwargs = dict(strategy_kwargs)
+        # 若 Gate 3 跨标的检验将 QQQ 替换为 SPY，同步替换 universe 中的 QQQ
+        if symbol.upper() == "SPY" and isinstance(run_kwargs.get("universe"), list):
+            run_kwargs["universe"] = [
+                ("SPY" if str(s).upper() == "QQQ" else s) for s in run_kwargs["universe"]
+            ]
+
         cfg = BacktestConfig(
             name=name,
             start_date=start_date,
             end_date=end_date,
-            symbols=[symbol],
+            symbols=symbols,
             initial_capital=self._initial_capital,
             strategy_version=strategy_version,
-            strategy_kwargs=strategy_kwargs,
+            strategy_kwargs=run_kwargs,
             use_synthetic_fallback=True,
             data_dir=self._data_dir,
             benchmark_symbol=symbol,
@@ -140,12 +197,19 @@ class DiagnosticEvaluator:
             "trade_records": trade_records,
         }
 
-    def _get_baseline(self, symbol: str, start_date: date, end_date: date) -> dict[str, Any]:
-        key = (symbol.upper(), start_date, end_date)
+    def _get_baseline(
+        self,
+        symbol: str,
+        start_date: date,
+        end_date: date,
+        baseline_strategy: str | None = None,
+    ) -> dict[str, Any]:
+        b_strat = baseline_strategy or self._baseline_strategy
+        key = (b_strat, symbol.upper(), start_date, end_date)
         if key not in self._baseline_cache:
             self._baseline_cache[key] = self._run_raw_backtest(
-                name=f"baseline_{self._baseline_strategy}_{symbol}",
-                strategy_version=self._baseline_strategy,
+                name=f"baseline_{b_strat}_{symbol}",
+                strategy_version=b_strat,
                 strategy_kwargs={},
                 symbol=symbol,
                 start_date=start_date,
@@ -179,7 +243,18 @@ class DiagnosticEvaluator:
                 f"Lockbox 起点 {self._lockbox_start}）。仅允许通过 Gate 4 终极盲测通道开启。"
             )
 
-        base = self._get_baseline(symbol, start_date, end_date)
+        multi_engine_families = {
+            "cross_asset_dual_momentum",
+            "sector_rotation_momentum",
+            "cta_tsmom_trend",
+            "vrp_income_engine",
+        }
+        effective_baseline = (
+            spec.strategy_version
+            if spec.strategy_version in multi_engine_families
+            else self._baseline_strategy
+        )
+        base = self._get_baseline(symbol, start_date, end_date, baseline_strategy=effective_baseline)
         cand = self._run_raw_backtest(
             name=f"{spec.candidate_id}_{symbol}",
             strategy_version=spec.strategy_version,

@@ -538,6 +538,10 @@ function modPills(kw) {{
   const pills = [];
   if (kw?.execution_guard?.enabled) pills.push('<span class="badge green">⚡ 不对称风控执行(慢加仓/快减仓)</span>');
   if (kw?.forward_bond?.enabled) pills.push('<span class="badge blue">🏦 债市前瞻定价刹车(DGS2/实际利率/通胀/OAS)</span>');
+  if (kw?.safe_haven_sweep?.enabled) {{
+    const shMode = kw.safe_haven_sweep.mode === 'cta_tsmom' ? '🌊 CTA跨市场趋势轮动' : '🛡️ 跨资产双动量避险';
+    pills.push(`<span class="badge green">${{shMode}}</span>`);
+  }}
   if (kw?.liquidity?.enabled) pills.push('<span class="badge blue">💧 宏观流动性刹车</span>');
   if (kw?.valuation?.enabled) pills.push('<span class="badge purple">🌡️ 纳指估值分位</span>');
   if (kw?.erp?.enabled) pills.push('<span class="badge amber">⚖️ 流动性×估值 ERP</span>');
@@ -1558,9 +1562,26 @@ function lockboxVerdict(e, lb) {{
   if (!lb) return {{ cls: "amber", text: "🔒 尚未开启保险柜盲测", note: "" }};
   const passed = e.status === "LOCKBOX_PASSED";
   if (!passed) return {{ cls: "red", text: "⚠️ 不推荐上线（未通过保险柜底线）", note: "样本外收益或回撤衰减超限，建议回到研发期继续进化。" }};
-  const strong = (lb.sharpe_delta >= -0.02) && (lb.max_dd_delta <= 0.005);
-  if (strong) return {{ cls: "green", text: "🏆 强推荐进入影子盘观察（样本外优于/持平基准）", note: "研发期与 2025+ 样本外双线稳健，建议先挂模拟盘跟踪真实盘口 1 个月。" }};
-  return {{ cls: "amber", text: "⚖️ 谨慎观察（通过底线，但近两年略逊于基准）", note: "虽然未触发样本外崩盘底线，但 2025~2026 收益/回撤弱于原版基准；请重点查看下方「自动分歧归因」和「仓位暴露图」判断是正常防守代价还是规则误触发，再决定是否上线。" }};
+  const strictStrong = (lb.sharpe_delta >= -0.02) && (lb.max_dd_delta <= 0.005);
+  const riskAdjStrong = (lb.sharpe_delta >= 0.10) && (lb.calmar_delta >= 0.15) && (lb.max_dd_delta <= 0.015);
+  if (strictStrong || riskAdjStrong) {{
+    const reason = strictStrong
+      ? "样本外优于/持平基准"
+      : "样本外夏普与卡玛显著跃升，回撤受控";
+    return {{
+      cls: "green",
+      text: `🏆 强推荐进入影子盘观察（${{reason}}）`,
+      note: "研发期与 2025+ 样本外双线显著领先基准，建议上线影子盘跟踪真实盘口与成交滑点。"
+    }};
+  }}
+  const betterReturnMoreDD = (lb.sharpe_delta > 0 && lb.calmar_delta > 0);
+  const subLabel = betterReturnMoreDD
+    ? "通过底线，夏普占优但回撤略增"
+    : "通过底线，但近两年略逊于基准";
+  const subNote = betterReturnMoreDD
+    ? "样本外夏普与卡玛优于基准，但最大回撤增幅略超 0.5%~1.5% 严格线；请结合下方「自动分歧归因」评估风险偏好后决定是否上线。"
+    : "虽然未触发样本外崩盘底线，但 2025~2026 收益/回撤弱于原版基准；请重点查看下方「自动分歧归因」和「仓位暴露图」判断是正常防守代价还是规则误触发，再决定是否上线。";
+  return {{ cls: "amber", text: `⚖️ 谨慎观察（${{subLabel}}）`, note: subNote }};
 }}
 
 function toggleLockboxCard(cid, forceState) {{

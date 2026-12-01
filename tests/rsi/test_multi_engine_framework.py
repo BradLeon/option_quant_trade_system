@@ -80,3 +80,75 @@ def test_new_skeletons_smoke_on_local_backtest_parquet():
         signals = strat.generate_signals(market, port, dp)
         assert isinstance(signals, list)
         assert isinstance(strat.on_day_end(market, port, dp), dict)
+
+
+def test_safe_haven_sweep_never_bleeds_on_non_rebalance_days_when_cash_at_5pct():
+    """回归测试：当现金被 SHV 扫至 5% 且当日无 QQQ LEAPS 买入需求时，绝不得每天误触发 SafeHaven 碎单卖出。"""
+    from unittest.mock import MagicMock
+
+    from src.strategy.models import Instrument, InstrumentType, PositionView
+
+    strat = StrategyRegistry.create(
+        "leaps_smartrisk_real_rate",
+        safe_haven_sweep={
+            "enabled": True,
+            "mode": "cross_asset",
+            "universe": ["GLD", "XLE", "UUP"],
+            "dedicated_budget_pct": 0.30,
+            "rebalance_frequency": 42,
+            "min_trade_pct": 0.08,
+        },
+    )
+    strat._sh_last_rebalance_day = 10
+    strat._trading_day_count = 15  # 距上次调仓仅 5 天，远未到 42 天
+
+    # 模拟父策略无任何 LEAPS 买入信号，但组合现金刚好 5%（SHV 扫余后的常态）
+    strat._momentum.compute = lambda m, dp: {
+        "symbol": "QQQ",
+        "target_pct": 0.0,
+        "momentum_score": 1,
+        "data_available": True,
+        "entry_allowed": False,
+        "vix": 22.0,
+        "_smartrisk_filtered": True,
+        "_macro_filtered": True,
+    }
+    market = MarketSnapshot(
+        date=date(2025, 3, 10),
+        prices={"QQQ": 480.0, "SHV": 110.0, "GLD": 270.0, "XLE": 90.0, "UUP": 29.0},
+        vix=22.0,
+    )
+    gld_pos = PositionView(
+        position_id="pos_gld",
+        instrument=Instrument(type=InstrumentType.STOCK, underlying="GLD"),
+        quantity=1000,
+        entry_price=260.0,
+        entry_date=date(2025, 1, 10),
+        current_price=270.0,
+        underlying_price=270.0,
+        unrealized_pnl=10_000.0,
+    )
+    shv_pos = PositionView(
+        position_id="pos_shv",
+        instrument=Instrument(type=InstrumentType.STOCK, underlying="SHV"),
+        quantity=6000,
+        entry_price=110.0,
+        entry_date=date(2025, 1, 10),
+        current_price=110.0,
+        underlying_price=110.0,
+        unrealized_pnl=0.0,
+    )
+    port = PortfolioState(
+        date=date(2025, 3, 10),
+        nlv=1_000_000.0,
+        cash=50_000.0,  # 刚好 5.0% NLV
+        margin_used=0.0,
+        positions=[gld_pos, shv_pos],
+    )
+    dp = MagicMock()
+    dp.get_macro_data.return_value = []
+    dp.get_history_kline.return_value = []
+
+    signals = strat.generate_signals(market, port, dp)
+    gld_sells = [s for s in signals if s.instrument.symbol == "GLD"]
+    assert gld_sells == [], f"Unexpected daily bleed sells on GLD: {gld_sells}"

@@ -276,6 +276,29 @@ class StrategyFormatter:
                     eg_parts.append(f"冷却要求 {cd} 交易日")
             lines.append(f"• **执行护栏**: {' | '.join(eg_parts)}")
 
+        # 全天候稳健层 (SafeHavenSweep)
+        sh = ctx.get("safe_haven_sweep") or {}
+        if sh:
+            sh_parts: list[str] = []
+            bp = sh.get("budget_pct")
+            if bp is not None:
+                sh_parts.append(f"预算 {float(bp):.0%}")
+            weights = sh.get("weights") or {}
+            held = sh.get("held") or {}
+            if weights:
+                w_str = ", ".join(f"{k}:{float(v):.0%}" for k, v in weights.items())
+                sh_parts.append(f"目标({w_str})")
+            elif held:
+                h_str = ", ".join(f"{k}×{v}" for k, v in held.items())
+                sh_parts.append(f"持有({h_str})")
+            elif sh.get("rebalance_due"):
+                sh_parts.append("无达标资产→SHV")
+            if sh.get("rebalance_due") is False and sh.get("rebalance_frequency"):
+                bd = sh.get("busdays_since_rebalance")
+                freq = sh["rebalance_frequency"]
+                sh_parts.append(f"调仓冷却({bd}/{freq}日)" if bd is not None else f"非调仓日(每{freq}日)")
+            lines.append(f"• **全天候稳健层**: {' | '.join(sh_parts)}")
+
         if len(lines) <= 1:
             return None
         return FeishuCardBuilder.create_text_element("\n".join(lines))
