@@ -525,6 +525,50 @@ def _create_bull_put_spread_conservative(**kwargs) -> StrategyProtocol:
     return BullPutSpreadStrategy(BullPutSpreadConfig(**overrides))
 
 
+def _create_cross_asset_dual_momentum(**kwargs) -> StrategyProtocol:
+    """方向 1 骨架：跨资产双动量配置（股 × 金 × 债 × 商品）。"""
+    from src.strategy.versions.cross_asset_dual_momentum import (
+        CrossAssetDualMomentumConfig,
+        CrossAssetDualMomentumStrategy,
+    )
+
+    config = CrossAssetDualMomentumConfig(**kwargs)
+    return CrossAssetDualMomentumStrategy(config)
+
+
+def _create_sector_rotation_momentum(**kwargs) -> StrategyProtocol:
+    """方向 2 骨架：高景气行业横截面动量轮动。"""
+    from src.strategy.versions.sector_rotation_momentum import (
+        SectorRotationConfig,
+        SectorRotationMomentumStrategy,
+    )
+
+    config = SectorRotationConfig(**kwargs)
+    return SectorRotationMomentumStrategy(config)
+
+
+def _create_vrp_income_engine(**kwargs) -> StrategyProtocol:
+    """方向 3 骨架：期权卖波 / PMCC 收租副引擎（VRP）。"""
+    from src.strategy.versions.vrp_income_engine import (
+        VRPIncomeConfig,
+        VRPIncomeEngineStrategy,
+    )
+
+    config = VRPIncomeConfig(**kwargs)
+    return VRPIncomeEngineStrategy(config)
+
+
+def _create_cta_tsmom_trend(**kwargs) -> StrategyProtocol:
+    """方向 4 骨架：CTA 跨市场时间序列动量（TSMOM）。"""
+    from src.strategy.versions.cta_tsmom_trend import (
+        CTATSMOMConfig,
+        CTATSMOMTrendStrategy,
+    )
+
+    config = CTATSMOMConfig(**kwargs)
+    return CTATSMOMTrendStrategy(config)
+
+
 def _create_short_put_with(**kwargs) -> StrategyProtocol:
     from src.strategy.versions.short_options import ShortPutStrategy, ShortPutConfig
     return ShortPutStrategy(ShortPutConfig(
@@ -623,6 +667,12 @@ _REGISTRY: dict[str, Any] = {
     "aw": _create_all_weather,
     "all_weather_equal": lambda **kw: _create_all_weather(use_inverse_vol=False, **kw),
     "all_weather_no_trend": lambda **kw: _create_all_weather(use_trend_filter=False, **kw),
+
+    # Multi-Engine Orthogonal Strategy Skeletons (Engine 2 ~ Engine 5)
+    "cross_asset_dual_momentum": _create_cross_asset_dual_momentum,
+    "sector_rotation_momentum": _create_sector_rotation_momentum,
+    "vrp_income_engine": _create_vrp_income_engine,
+    "cta_tsmom_trend": _create_cta_tsmom_trend,
 
     # Short put (native V2)
     "short_put_with_assignment": _create_short_put_with,
