@@ -265,6 +265,84 @@ def _create_leaps_smartrisk(**kwargs) -> StrategyProtocol:
     return LeapsSmartRiskStrategy(config)
 
 
+_MACRO_SMARTRISK_FIELD_ALIASES: dict[str, dict[str, str]] = {
+    "execution_guard": {
+        "bypass_cooldown_on_derisk": "fast_derisk_bypass_cooldown",
+        "bypass_derisk_cooldown": "fast_derisk_bypass_cooldown",
+        "derisk_bypass_cooldown": "fast_derisk_bypass_cooldown",
+        "add_rebalance_threshold": "rebalance_up_threshold",
+        "up_rebalance_threshold": "rebalance_up_threshold",
+        "derisk_rebalance_threshold": "rebalance_down_threshold",
+        "down_rebalance_threshold": "rebalance_down_threshold",
+    },
+}
+
+
+def get_macro_smartrisk_block_fields() -> dict[str, list[str]]:
+    """返回 leaps_macro_smartrisk 各可插拔配置块的精确字段名（供 LLM 提示词与清洗器共享）。"""
+    from dataclasses import fields
+
+    from src.strategy.signals.macro_valuation import (
+        BondPricingModulatorConfig,
+        ERPModulatorConfig,
+        LiquidityModulatorConfig,
+        ValuationModulatorConfig,
+    )
+    from src.strategy.versions.leaps_macro_smartrisk import ExecutionGuardConfig
+
+    return {
+        "liquidity": [f.name for f in fields(LiquidityModulatorConfig)],
+        "valuation": [f.name for f in fields(ValuationModulatorConfig)],
+        "erp": [f.name for f in fields(ERPModulatorConfig)],
+        "forward_bond": [f.name for f in fields(BondPricingModulatorConfig)],
+        "execution_guard": [f.name for f in fields(ExecutionGuardConfig)],
+    }
+
+
+def normalize_macro_smartrisk_kwargs(raw_kwargs: dict[str, Any]) -> dict[str, Any]:
+    """将 LLM 生成的 strategy_kwargs 规范化为合法 dataclass 字段（映射常见别名并剔除未知键）。"""
+    from dataclasses import fields
+
+    from src.strategy.signals.macro_valuation import (
+        BondPricingModulatorConfig,
+        ERPModulatorConfig,
+        LiquidityModulatorConfig,
+        ValuationModulatorConfig,
+    )
+    from src.strategy.versions.leaps_macro_smartrisk import ExecutionGuardConfig
+    from src.strategy.versions.leaps_smartrisk import BearLimiterConfig, PanicBreakerConfig
+
+    block_cls_map = {
+        "liquidity": LiquidityModulatorConfig,
+        "valuation": ValuationModulatorConfig,
+        "erp": ERPModulatorConfig,
+        "forward_bond": BondPricingModulatorConfig,
+        "execution_guard": ExecutionGuardConfig,
+        "panic": PanicBreakerConfig,
+        "bear": BearLimiterConfig,
+    }
+    cleaned: dict[str, Any] = {}
+    for block_key, block_val in (raw_kwargs or {}).items():
+        if block_key in block_cls_map and isinstance(block_val, dict):
+            valid_names = {f.name for f in fields(block_cls_map[block_key])}
+            aliases = _MACRO_SMARTRISK_FIELD_ALIASES.get(block_key, {})
+            norm_block: dict[str, Any] = {}
+            for k, v in block_val.items():
+                canonical = aliases.get(k, k)
+                if canonical in valid_names:
+                    # 显式标准键优先于别名键
+                    if canonical not in norm_block or k == canonical:
+                        norm_block[canonical] = v
+                else:
+                    logger.warning(
+                        f"Ignoring unknown field '{k}' in {block_key} config (valid={sorted(valid_names)})"
+                    )
+            cleaned[block_key] = norm_block
+        else:
+            cleaned[block_key] = block_val
+    return cleaned
+
+
 def _create_leaps_macro_smartrisk(**kwargs) -> StrategyProtocol:
     """LEAPS + Macro SmartRisk: 3-tier SmartRisk + pluggable Tier 4 liquidity/valuation/ERP/forward_bond."""
     from src.strategy.signals.macro_valuation import (
@@ -283,7 +361,7 @@ def _create_leaps_macro_smartrisk(**kwargs) -> StrategyProtocol:
         PanicBreakerConfig,
     )
 
-    cfg_kwargs = dict(kwargs)
+    cfg_kwargs = normalize_macro_smartrisk_kwargs(dict(kwargs))
     for key, cls in (
         ("liquidity", LiquidityModulatorConfig),
         ("valuation", ValuationModulatorConfig),

@@ -75,8 +75,30 @@ class BrainAdapter(Protocol):
     ) -> str: ...
 
 
+GEMINI_INTERACTIONS_URL = "https://generativelanguage.googleapis.com/v1beta/interactions"
 GEMINI_OPENAI_BASE_URL = "https://generativelanguage.googleapis.com/v1beta/openai"
-DEFAULT_GEMINI_MODEL = "gemini-2.5-flash"
+DEFAULT_GEMINI_MODEL = "gemini-4-carbon"
+DEFAULT_GEMINI_THINKING_LEVEL = "medium"
+
+
+def _build_proxy_openers() -> list[urllib.request.OpenerDirector]:
+    """构造网络 opener 列表：优先使用环境变量代理，未配置时自动兜底本机常见代理端口（10080 / 7897）。"""
+    has_env_proxy = bool(
+        os.environ.get("HTTPS_PROXY")
+        or os.environ.get("https_proxy")
+        or os.environ.get("HTTP_PROXY")
+        or os.environ.get("http_proxy")
+    )
+    if has_env_proxy:
+        return [urllib.request.build_opener()]
+    custom_proxy = (os.environ.get("RSI_LLM_PROXY") or "").strip()
+    proxy_urls = [p for p in [custom_proxy, "http://127.0.0.1:10080", "http://127.0.0.1:7897"] if p]
+    openers = [
+        urllib.request.build_opener(urllib.request.ProxyHandler({"http": pu, "https": pu}))
+        for pu in dict.fromkeys(proxy_urls)
+    ]
+    openers.append(urllib.request.build_opener(urllib.request.ProxyHandler({})))
+    return openers
 
 
 def _load_dotenv_if_present(dotenv_path: Path | None = None) -> None:
@@ -162,75 +184,106 @@ class OpenAICompatibleBrainAdapter:
             self._model = model or os.environ.get("RSI_LLM_MODEL", "gpt-4o-mini")
         if timeout is None:
             try:
-                timeout = float(os.environ.get("RSI_LLM_TIMEOUT", "90"))
+                timeout = float(os.environ.get("RSI_LLM_TIMEOUT", "120"))
             except ValueError:
-                timeout = 90.0
+                timeout = 120.0
         self._timeout = timeout
+        # 对 Gemini 等默认深度思考模型，默认使用 reasoning_effort="low" 避免思考超长导致超时（可通过 RSI_LLM_REASONING_EFFORT 调整）
+        env_effort = os.environ.get("RSI_LLM_REASONING_EFFORT")
+        if env_effort is not None:
+            self._reasoning_effort: str | None = env_effort.strip() or None
+        elif "gemini-" in self._model.lower():
+            self._reasoning_effort = "low"
+        else:
+            self._reasoning_effort = None
         self.last_source: str = "llm"
         self.last_error: str = ""
 
     def _build_openers(self) -> list[urllib.request.OpenerDirector]:
-        """构造网络 opener 列表：优先使用环境变量代理，未配置时自动兜底本机常见代理端口（10080 / 7897）。"""
-        has_env_proxy = bool(
-            os.environ.get("HTTPS_PROXY")
-            or os.environ.get("https_proxy")
-            or os.environ.get("HTTP_PROXY")
-            or os.environ.get("http_proxy")
-        )
-        if has_env_proxy:
-            return [urllib.request.build_opener()]
-        # 无环境变量代理时，优先尝试本机代理端口（10080 为默认，7897 次之），最后回退直连
-        custom_proxy = (os.environ.get("RSI_LLM_PROXY") or "").strip()
-        proxy_urls = [p for p in [custom_proxy, "http://127.0.0.1:10080", "http://127.0.0.1:7897"] if p]
-        openers = [
-            urllib.request.build_opener(urllib.request.ProxyHandler({"http": pu, "https": pu}))
-            for pu in dict.fromkeys(proxy_urls)
-        ]
-        openers.append(urllib.request.build_opener(urllib.request.ProxyHandler({})))
-        return openers
+        return _build_proxy_openers()
+
+    @staticmethod
+    def _read_stream_or_json(resp: Any) -> str:
+        """兼容 SSE 流式响应（data: {...}）与普通一次性 JSON 响应。"""
+        content_type = str(resp.headers.get("Content-Type", "") or "").lower()
+        if "text/event-stream" not in content_type:
+            raw_bytes = resp.read()
+            raw_text = raw_bytes.decode("utf-8", errors="ignore").strip()
+            if raw_text.startswith("{"):
+                data = json.loads(raw_text)
+                return str(data["choices"][0]["message"]["content"])
+            # 某些代理可能未透传 text/event-stream header，但正文仍是 SSE
+            lines = raw_text.splitlines()
+        else:
+            lines = [raw_line.decode("utf-8", errors="ignore") for raw_line in resp]
+
+        chunks: list[str] = []
+        for raw_line in lines:
+            line = raw_line.strip()
+            if not line.startswith("data:"):
+                continue
+            payload = line[5:].strip()
+            if not payload or payload == "[DONE]":
+                continue
+            obj = json.loads(payload)
+            choices = obj.get("choices") or []
+            if not choices:
+                continue
+            delta = choices[0].get("delta") or choices[0].get("message") or {}
+            piece = delta.get("content")
+            if piece:
+                chunks.append(str(piece))
+        return "".join(chunks)
 
     def _chat(self, system_prompt: str, user_prompt: str, json_mode: bool = False) -> str:
         if not self._api_key:
             raise RuntimeError("Missing RSI_LLM_API_KEY or GEMINI_API_KEY for OpenAICompatibleBrainAdapter")
 
-        body: dict[str, Any] = {
-            "model": self._model,
-            "temperature": 0.3,
-            "messages": [
-                {"role": "system", "content": system_prompt},
-                {"role": "user", "content": user_prompt},
-            ],
-        }
-        if json_mode:
-            body["response_format"] = {"type": "json_object"}
+        def _send_once(use_effort: bool) -> str:
+            body: dict[str, Any] = {
+                "model": self._model,
+                "temperature": 0.3,
+                "stream": True,
+                "messages": [
+                    {"role": "system", "content": system_prompt},
+                    {"role": "user", "content": user_prompt},
+                ],
+            }
+            if json_mode:
+                body["response_format"] = {"type": "json_object"}
+            if use_effort and self._reasoning_effort:
+                body["reasoning_effort"] = self._reasoning_effort
 
-        req = urllib.request.Request(
-            f"{self._base_url}/chat/completions",
-            data=json.dumps(body).encode("utf-8"),
-            headers={
-                "Content-Type": "application/json",
-                "Authorization": f"Bearer {self._api_key}",
-            },
-            method="POST",
-        )
-        last_net_err: Exception | None = None
-        for opener in self._build_openers():
-            try:
-                with opener.open(req, timeout=self._timeout) as resp:
-                    data = json.loads(resp.read().decode("utf-8"))
-                return str(data["choices"][0]["message"]["content"])
-            except urllib.error.HTTPError as exc:
-                # 服务端已明确响应 HTTP 状态码（如 400/401/429），无需换代理重试
-                err_body = ""
+            req = urllib.request.Request(
+                f"{self._base_url}/chat/completions",
+                data=json.dumps(body).encode("utf-8"),
+                headers={
+                    "Content-Type": "application/json",
+                    "Authorization": f"Bearer {self._api_key}",
+                },
+                method="POST",
+            )
+            last_net_err: Exception | None = None
+            for opener in self._build_openers():
                 try:
-                    err_body = exc.read().decode("utf-8", errors="ignore")[:500]
-                except Exception:
-                    pass
-                raise RuntimeError(f"HTTP {exc.code} ({self._model}): {err_body or exc.reason}") from exc
-            except Exception as exc:
-                last_net_err = exc
-                continue
-        raise RuntimeError(f"Network/proxy error ({self._model}): {last_net_err}") from last_net_err
+                    with opener.open(req, timeout=self._timeout) as resp:
+                        return self._read_stream_or_json(resp)
+                except urllib.error.HTTPError as exc:
+                    # 服务端已明确响应 HTTP 状态码（如 400/401/429），无需换代理重试
+                    err_body = ""
+                    try:
+                        err_body = exc.read().decode("utf-8", errors="ignore")[:500]
+                    except Exception:
+                        pass
+                    if use_effort and exc.code == 400 and "reasoning_effort" in err_body.lower():
+                        return _send_once(use_effort=False)
+                    raise RuntimeError(f"HTTP {exc.code} ({self._model}): {err_body or exc.reason}") from exc
+                except Exception as exc:
+                    last_net_err = exc
+                    continue
+            raise RuntimeError(f"Network/proxy error ({self._model}): {last_net_err}") from last_net_err
+
+        return _send_once(use_effort=True)
 
     def propose_candidates(
         self,
@@ -272,16 +325,206 @@ class OpenAICompatibleBrainAdapter:
             return PlaybookCurator.format_deterministic_reflection(round_payload)
 
 
+class GeminiInteractionsBrainAdapter:
+    """Google Gemini 官方 Interactions API 客户端（严格按 gemini-4-carbon 官方文档实现）。
+
+    规范要点（https://aistudio.google.com/docs/whats-new-gemini-4-carbon）：
+    - Endpoint : POST https://generativelanguage.googleapis.com/v1beta/interactions
+    - Auth     : Header `x-goog-api-key: $GEMINI_API_KEY`
+    - Request  : `model`, `stream: true`, `system_instruction`, `input`,
+                 `generation_config: {"thinking_level": "low"|"medium"|"high"}`
+                 （注意：gemini-4-carbon 忽略 temperature/top_p/top_k，严禁传 thinking_budget）
+    - Response : SSE (`text/event-stream`) 实时推送 `interaction.created` / `step.start` /
+                 `step.delta` / `interaction.completed` 及 `: keep-alive` 心跳；
+                 仅提取 `event_type == "step.delta"` 且 `delta.type == "text"` 的文本分片，
+                 彻底隔离内部 `thought` / `signature` 载荷，避免长思考触发代理超时。
+    """
+
+    def __init__(
+        self,
+        api_key: str | None = None,
+        endpoint: str | None = None,
+        model: str | None = None,
+        thinking_level: str | None = None,
+        timeout: float | None = None,
+    ) -> None:
+        _load_dotenv_if_present()
+        self._api_key = (api_key or os.environ.get("GEMINI_API_KEY") or "").strip()
+        self._endpoint = (endpoint or os.environ.get("GEMINI_INTERACTIONS_URL") or GEMINI_INTERACTIONS_URL).strip()
+        self._model = (
+            model
+            or os.environ.get("GEMINI_MODEL")
+            or os.environ.get("RSI_LLM_MODEL")
+            or DEFAULT_GEMINI_MODEL
+        ).strip()
+        raw_level = (
+            thinking_level
+            or os.environ.get("GEMINI_THINKING_LEVEL")
+            or os.environ.get("RSI_LLM_THINKING_LEVEL")
+            or DEFAULT_GEMINI_THINKING_LEVEL
+        ).strip().lower()
+        self._thinking_level = raw_level if raw_level in ("low", "medium", "high") else DEFAULT_GEMINI_THINKING_LEVEL
+        if timeout is None:
+            try:
+                timeout = float(os.environ.get("RSI_LLM_TIMEOUT", "180"))
+            except ValueError:
+                timeout = 180.0
+        self._timeout = timeout
+        self.last_source: str = "llm"
+        self.last_error: str = ""
+
+    @staticmethod
+    def _read_interactions_stream(resp: Any) -> str:
+        """严格按 Interactions API SSE 事件流解析，仅提取 delta.type == 'text' 文本输出。"""
+        content_type = str(resp.headers.get("Content-Type", "") or "").lower()
+        if "text/event-stream" not in content_type:
+            raw_text = resp.read().decode("utf-8", errors="ignore").strip()
+            if raw_text.startswith("{"):
+                data = json.loads(raw_text)
+                if isinstance(data.get("output_text"), str):
+                    return data["output_text"]
+                outputs = data.get("outputs") or (data.get("interaction") or {}).get("outputs") or []
+                return "".join(
+                    str(o.get("text", ""))
+                    for o in outputs
+                    if isinstance(o, dict) and o.get("type") == "text"
+                )
+            lines = raw_text.splitlines()
+        else:
+            lines = (raw_line.decode("utf-8", errors="ignore") for raw_line in resp)
+
+        chunks: list[str] = []
+        for raw_line in lines:
+            line = raw_line.strip()
+            # 忽略空行、event: 声明行与代理/服务端心跳 (: keep-alive)
+            if not line or line.startswith(":") or not line.startswith("data:"):
+                continue
+            payload = line[5:].strip()
+            if not payload or payload == "[DONE]":
+                continue
+            try:
+                event = json.loads(payload)
+            except json.JSONDecodeError:
+                continue
+            if event.get("event_type") == "step.delta":
+                delta = event.get("delta") or {}
+                if delta.get("type") == "text" and delta.get("text"):
+                    chunks.append(str(delta["text"]))
+        return "".join(chunks)
+
+    def _chat(self, system_prompt: str, user_prompt: str, json_mode: bool = False) -> str:
+        if not self._api_key:
+            raise RuntimeError("Missing GEMINI_API_KEY for GeminiInteractionsBrainAdapter")
+
+        sys_text = system_prompt
+        if json_mode and "JSON" not in sys_text.upper():
+            sys_text = f"{sys_text}\n请仅输出严格合法的 JSON 对象，不要包含额外解释。"
+
+        body: dict[str, Any] = {
+            "model": self._model,
+            "stream": True,
+            "system_instruction": sys_text,
+            "input": user_prompt,
+            "generation_config": {
+                "thinking_level": self._thinking_level,
+            },
+        }
+        req = urllib.request.Request(
+            self._endpoint,
+            data=json.dumps(body).encode("utf-8"),
+            headers={
+                "Content-Type": "application/json",
+                "x-goog-api-key": self._api_key,
+            },
+            method="POST",
+        )
+        last_net_err: Exception | None = None
+        for opener in _build_proxy_openers():
+            try:
+                with opener.open(req, timeout=self._timeout) as resp:
+                    text = self._read_interactions_stream(resp)
+                    if not text.strip():
+                        raise RuntimeError(f"Empty text output from Interactions API ({self._model})")
+                    return text
+            except urllib.error.HTTPError as exc:
+                err_body = ""
+                try:
+                    err_body = exc.read().decode("utf-8", errors="ignore")[:500]
+                except Exception:
+                    pass
+                raise RuntimeError(f"HTTP {exc.code} ({self._model}): {err_body or exc.reason}") from exc
+            except Exception as exc:
+                last_net_err = exc
+                continue
+        raise RuntimeError(f"Network/proxy error ({self._model}): {last_net_err}") from last_net_err
+
+    def propose_candidates(
+        self,
+        prompt: str,
+        context: dict[str, Any],
+        max_candidates: int = 3,
+    ) -> list[dict[str, Any]]:
+        self.last_source = "llm"
+        self.last_error = ""
+        try:
+            raw = self._chat(
+                system_prompt=(
+                    "你是资深量化投资研究员，负责提出结构化、抗过拟合、符合标准离散参数网格的策略改进假设。"
+                    "必须严格仅输出 JSON 对象（不要用 Markdown 代码块包裹之外的多余文本）: {\"candidates\": [...]}。"
+                ),
+                user_prompt=prompt,
+                json_mode=True,
+            )
+            parsed = json.loads(_strip_json_fences(raw))
+            items = parsed.get("candidates", parsed if isinstance(parsed, list) else [])
+            if items:
+                return list(items)[:max_candidates]
+            self.last_error = "LLM 返回空候选列表"
+        except Exception as exc:
+            self.last_error = str(exc)
+            logger.warning(f"Gemini Interactions API propose failed ({exc}); falling back to DiagnosticGuidedBrainAdapter.")
+        self.last_source = "fallback"
+        return DiagnosticGuidedBrainAdapter().propose_candidates(prompt, context, max_candidates=max_candidates)
+
+    def reflect_round(self, prompt: str, round_payload: dict[str, Any]) -> str:
+        try:
+            return self._chat(
+                system_prompt="你是量化研究错题本管理员，请用简洁大白话总结本轮成败规律与下轮建议（Markdown 列表）。",
+                user_prompt=prompt,
+                json_mode=False,
+            )
+        except Exception as exc:
+            logger.warning(f"Gemini Interactions API reflect failed ({exc}); falling back to deterministic reflection.")
+            return PlaybookCurator.format_deterministic_reflection(round_payload)
+
+
 def resolve_default_brain_adapter() -> BrainAdapter:
-    """根据 .env / 环境变量自动选择大脑：优先 RSI_LLM_API_KEY / GEMINI_API_KEY，否则回退离线启发式大脑。"""
+    """根据 .env / 环境变量自动选择大脑：
+    - 配置了 RSI_LLM_API_KEY → OpenAICompatibleBrainAdapter
+    - 配置了 GEMINI_API_KEY → 优先使用官方 GeminiInteractionsBrainAdapter (/v1beta/interactions)
+      （若显式指定 GEMINI_BASE_URL 指向 OpenAI 兼容路径，则仍走 OpenAICompatibleBrainAdapter）
+    - 否则回退离线启发式大脑 DiagnosticGuidedBrainAdapter
+    """
     _load_dotenv_if_present()
     mode = os.environ.get("RSI_BRAIN_MODE", "auto").strip().lower()
     if mode == "heuristic":
         return DiagnosticGuidedBrainAdapter()
-    if _is_valid_api_key(os.environ.get("RSI_LLM_API_KEY")) or _is_valid_api_key(os.environ.get("GEMINI_API_KEY")):
+    if _is_valid_api_key(os.environ.get("RSI_LLM_API_KEY")):
         adapter = OpenAICompatibleBrainAdapter()
         logger.info(f"RSI Brain using OpenAICompatibleBrainAdapter (model={adapter._model}, base={adapter._base_url})")
         return adapter
+    if _is_valid_api_key(os.environ.get("GEMINI_API_KEY")):
+        custom_base = (os.environ.get("GEMINI_BASE_URL") or "").strip().rstrip("/")
+        if custom_base.endswith("/openai"):
+            adapter = OpenAICompatibleBrainAdapter()
+            logger.info(f"RSI Brain using OpenAICompatibleBrainAdapter (model={adapter._model}, base={adapter._base_url})")
+            return adapter
+        g_adapter = GeminiInteractionsBrainAdapter()
+        logger.info(
+            f"RSI Brain using GeminiInteractionsBrainAdapter "
+            f"(model={g_adapter._model}, thinking_level={g_adapter._thinking_level}, endpoint={g_adapter._endpoint})"
+        )
+        return g_adapter
     return DiagnosticGuidedBrainAdapter()
 
 
@@ -774,9 +1017,12 @@ class HypothesisGenerator:
 
     @staticmethod
     def allowed_grid_schema() -> dict[str, Any]:
+        from src.strategy.registry import get_macro_smartrisk_block_fields
+
         return {
             "max_active_modulators": 2,
             "available_blocks": ["liquidity", "valuation", "erp", "forward_bond", "execution_guard"],
+            "block_fields": get_macro_smartrisk_block_fields(),
             "lookback_days": sorted(ALLOWED_LOOKBACK_DAYS),
             "sma_days": sorted(ALLOWED_SMA_DAYS),
             "high_percentiles": sorted(ALLOWED_HIGH_PERCENTILES),
@@ -896,6 +1142,8 @@ class HypothesisGenerator:
         default_parent_id: str = "leaps_smartrisk",
     ) -> list[HypothesisSpec]:
         """将原始 JSON 候选列表解析并规范化为 HypothesisSpec 列表。"""
+        from src.strategy.registry import normalize_macro_smartrisk_kwargs
+
         specs: list[HypothesisSpec] = []
         for idx, item in enumerate(raw_items):
             merged = dict(item)
@@ -903,6 +1151,8 @@ class HypothesisGenerator:
             merged.setdefault("parent_id", default_parent_id)
             merged["round_num"] = round_num
             merged.setdefault("strategy_version", "leaps_macro_smartrisk")
+            if isinstance(merged.get("strategy_kwargs"), dict):
+                merged["strategy_kwargs"] = normalize_macro_smartrisk_kwargs(merged["strategy_kwargs"])
             specs.append(HypothesisSpec.from_dict(merged))
         return specs
 
