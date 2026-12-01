@@ -285,7 +285,9 @@ class StrategyFormatter:
                 sh_parts.append(f"预算 {float(bp):.0%}")
             weights = sh.get("weights") or {}
             held = sh.get("held") or {}
-            if weights:
+            if sh.get("funded_core_leaps"):
+                sh_parts.append("减仓腾挪资金→QQQ LEAPS")
+            elif weights:
                 w_str = ", ".join(f"{k}:{float(v):.0%}" for k, v in weights.items())
                 sh_parts.append(f"目标({w_str})")
             elif held:
@@ -298,6 +300,30 @@ class StrategyFormatter:
                 freq = sh["rebalance_frequency"]
                 sh_parts.append(f"调仓冷却({bd}/{freq}日)" if bd is not None else f"非调仓日(每{freq}日)")
             lines.append(f"• **全天候稳健层**: {' | '.join(sh_parts)}")
+
+            candidates = sh.get("candidates") or []
+            if isinstance(candidates, list) and candidates:
+                cand_parts: list[str] = []
+                for c in candidates:
+                    if not isinstance(c, dict):
+                        continue
+                    sym = str(c.get("symbol", "?"))
+                    st = str(c.get("status", ""))
+                    if st == "insufficient_data":
+                        cand_parts.append(f"{sym}:数据不足({c.get('bars', 0)}/{c.get('need', '?')})")
+                    elif "above_sma" in c:
+                        px = c.get("close")
+                        px_str = f"${float(px):.1f}" if px is not None else ""
+                        cmp_op = ">" if c.get("above_sma") else "≤"
+                        mom = c.get("mom_ret")
+                        mom_str = f"{float(mom):+.1%}" if mom is not None else "N/A"
+                        badge = "✓" if st == "selected" else ("✗" if st in ("below_sma", "neg_momentum") else "")
+                        cand_parts.append(f"{sym} {px_str}{cmp_op}SMA({mom_str}{badge})")
+                    elif "strength" in c:
+                        badge = "✓" if st == "selected" else "✗"
+                        cand_parts.append(f"{sym} 趋势{float(c['strength']):+.2f}({badge})")
+                if cand_parts:
+                    lines.append(f"  └ 候选评分: `{' | '.join(cand_parts)}`")
 
         if len(lines) <= 1:
             return None

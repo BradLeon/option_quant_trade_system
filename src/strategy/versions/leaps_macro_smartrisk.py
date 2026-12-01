@@ -254,6 +254,16 @@ class LeapsMacroSmartRiskStrategy(LeapsSmartRiskStrategy):
                                 alert_type=AlertType.REBALANCE,
                             )
                         )
+                if self._live_context_mode and isinstance(self._last_signal_detail, dict):
+                    self._last_signal_detail["safe_haven_sweep"] = {
+                        "mode": sh_cfg.mode,
+                        "universe": sh_universe,
+                        "budget_pct": sh_cfg.dedicated_budget_pct or sh_cfg.max_idle_allocation,
+                        "held": {p.instrument.symbol.upper(): p.quantity for p in sh_positions},
+                        "rebalance_due": False,
+                        "funded_core_leaps": True,
+                        "orders": len(sh_exits),
+                    }
                 return core_exits + sh_exits + shv_exits + extra_shv_exits + core_entries + shv_entries
 
         # 2) 判断是否触发避险/CTA 闲置资金再平衡
@@ -305,11 +315,16 @@ class LeapsMacroSmartRiskStrategy(LeapsSmartRiskStrategy):
         if not due_rebal:
             if self._live_context_mode and isinstance(self._last_signal_detail, dict):
                 held_map = {p.instrument.symbol.upper(): p.quantity for p in sh_positions}
+                obs_weights, obs_candidates = self._evaluate_safe_haven_candidates(
+                    market, data_provider, sh_universe
+                )
                 self._last_signal_detail["safe_haven_sweep"] = {
                     "mode": sh_cfg.mode,
                     "universe": sh_universe,
                     "budget_pct": sh_cfg.dedicated_budget_pct or sh_cfg.max_idle_allocation,
                     "held": held_map,
+                    "target_preview": {k: round(v, 4) for k, v in obs_weights.items()},
+                    "candidates": obs_candidates,
                     "rebalance_due": False,
                     "busdays_since_rebalance": sh_busdays,
                     "rebalance_frequency": sh_cfg.rebalance_frequency,
@@ -321,6 +336,7 @@ class LeapsMacroSmartRiskStrategy(LeapsSmartRiskStrategy):
                     held=held_map,
                     busdays_since_rebalance=sh_busdays,
                     rebalance_frequency=sh_cfg.rebalance_frequency,
+                    candidates=obs_candidates,
                 )
             return core_exits + shv_exits + extra_shv_exits + core_entries + shv_entries
 
@@ -331,7 +347,9 @@ class LeapsMacroSmartRiskStrategy(LeapsSmartRiskStrategy):
             deployable_idle = min(max_safe_liquid, nlv * float(sh_cfg.dedicated_budget_pct))
         else:
             deployable_idle = max_safe_liquid * sh_cfg.max_idle_allocation
-        target_weights = self._compute_safe_haven_weights(market, data_provider, sh_universe)
+        target_weights, sh_candidates = self._evaluate_safe_haven_candidates(
+            market, data_provider, sh_universe
+        )
 
         # 生成避险 ETF 卖出（减仓/清仓）与买入信号（严格遵守 min_trade_pct 死区降频）
         sh_pos_map = {p.instrument.symbol.upper(): p for p in sh_positions}
@@ -409,13 +427,17 @@ class LeapsMacroSmartRiskStrategy(LeapsSmartRiskStrategy):
         self._sh_last_rebalance_day = self._trading_day_count
         if sh_exits or sh_entries:
             self._sh_last_rebalance_date = market.date
+        held_map = {p.instrument.symbol.upper(): p.quantity for p in sh_positions}
         if isinstance(self._last_signal_detail, dict):
             self._last_signal_detail["safe_haven_sweep"] = {
                 "mode": sh_cfg.mode,
                 "universe": sh_universe,
                 "budget_pct": sh_cfg.dedicated_budget_pct or sh_cfg.max_idle_allocation,
                 "deployable_idle_pct": round(deployable_idle / nlv, 4),
+                "held": held_map,
                 "weights": {k: round(v, 4) for k, v in target_weights.items()},
+                "candidates": sh_candidates,
+                "orders": len(sh_exits) + len(sh_entries),
                 "rebalance_due": True,
                 "busdays_since_rebalance": sh_busdays,
                 "rebalance_frequency": sh_cfg.rebalance_frequency,
@@ -426,8 +448,10 @@ class LeapsMacroSmartRiskStrategy(LeapsSmartRiskStrategy):
                 "pass" if (sh_exits or sh_entries) else "info",
                 mode=sh_cfg.mode,
                 budget_pct=round(deployable_idle / nlv, 4),
+                held=held_map,
                 target_weights={k: round(v, 3) for k, v in target_weights.items()},
                 orders=len(sh_exits) + len(sh_entries),
+                candidates=sh_candidates,
             )
 
         return core_exits + sh_exits + shv_exits + extra_shv_exits + core_entries + sh_entries + shv_entries
@@ -436,12 +460,26 @@ class LeapsMacroSmartRiskStrategy(LeapsSmartRiskStrategy):
         self, market: MarketSnapshot, data_provider: Any, universe: list[str]
     ) -> dict[str, float]:
         """按方向 1 (cross_asset) 或方向 4 (cta_tsmom) 计算非股避险资产目标权重（和 <= 1.0）。"""
+        weights, _ = self._evaluate_safe_haven_candidates(market, data_provider, universe)
+        return weights
+
+    def _evaluate_safe_haven_candidates(
+        self, market: MarketSnapshot, data_provider: Any, universe: list[str]
+    ) -> tuple[dict[str, float], list[dict[str, Any]]]:
+        """评估全天候稳健层候选池，返回 (目标权重字典, 逐标的评分明细列表)。
+
+        回溯窗口采用 ``need * 2 + 30`` 自然日（如 SMA200 对应 430 天 > 365 天），
+        与 ``src/strategy/signals/momentum.py`` 一致，在 IBKR TWS 中直接映射为
+        ``durationStr="2 Y"``，规避 IBKR 对 ``> 11 M`` 月份字符串的 Error 321 限制。
+        """
         cfg = self._safe_haven
+        candidates: list[dict[str, Any]] = []
         if cfg.mode == "cta_tsmom":
             lookbacks = (21, 63, 126, 252)
             need = max(max(lookbacks) + 1, cfg.vol_lookback + 1)
-            start = market.date - timedelta(days=int(need * 1.6) + 30)
+            start = market.date - timedelta(days=need * 2 + 30)
             raw: dict[str, float] = {}
+            cand_by_sym: dict[str, dict[str, Any]] = {}
             n_assets = max(1, len(universe))
             for sym in universe:
                 try:
@@ -450,12 +488,26 @@ class LeapsMacroSmartRiskStrategy(LeapsSmartRiskStrategy):
                     bars = []
                 closes = [float(b.close) for b in (bars or []) if b.close and b.close > 0]
                 if len(closes) < need:
+                    candidates.append(
+                        {"symbol": sym, "bars": len(closes), "need": need, "status": "insufficient_data"}
+                    )
                     continue
                 votes = [1.0 if closes[-1] > closes[-1 - lb] else -1.0 for lb in lookbacks if closes[-1 - lb] > 0]
                 if not votes:
+                    candidates.append(
+                        {"symbol": sym, "close": round(closes[-1], 2), "status": "insufficient_data"}
+                    )
                     continue
                 strength = sum(votes) / float(len(votes))
                 if strength <= 0:
+                    candidates.append(
+                        {
+                            "symbol": sym,
+                            "close": round(closes[-1], 2),
+                            "strength": round(strength, 3),
+                            "status": "non_positive_trend",
+                        }
+                    )
                     continue
                 rets = [
                     closes[i] / closes[i - 1] - 1.0
@@ -463,22 +515,43 @@ class LeapsMacroSmartRiskStrategy(LeapsSmartRiskStrategy):
                     if closes[i - 1] > 0
                 ]
                 if len(rets) < 10:
+                    candidates.append(
+                        {
+                            "symbol": sym,
+                            "close": round(closes[-1], 2),
+                            "strength": round(strength, 3),
+                            "status": "insufficient_data",
+                        }
+                    )
                     continue
                 mean_r = sum(rets) / len(rets)
                 var_r = sum((r - mean_r) ** 2 for r in rets) / max(1, len(rets) - 1)
                 ann_vol = max(math.sqrt(var_r) * math.sqrt(252.0), 0.05)
                 w = min(0.45, strength * (cfg.target_vol / ann_vol) / float(n_assets) * 1.5)
+                entry: dict[str, Any] = {
+                    "symbol": sym,
+                    "close": round(closes[-1], 2),
+                    "strength": round(strength, 3),
+                    "ann_vol": round(ann_vol, 4),
+                    "status": "selected" if w > 1e-4 else "zero_weight",
+                }
+                candidates.append(entry)
                 if w > 1e-4:
                     raw[sym] = w
+                    cand_by_sym[sym] = entry
             gross = sum(raw.values())
             if gross > 1.0:
                 raw = {k: v / gross for k, v in raw.items()}
-            return raw
+            for sym, w in raw.items():
+                if sym in cand_by_sym:
+                    cand_by_sym[sym]["weight"] = round(w, 4)
+            return raw, candidates
 
         # mode == "cross_asset"（方向 1：绝对趋势 + 相对动量 Top-K + 波动率倒数定权）
         need = max(cfg.trend_sma_period, cfg.momentum_lookback + 1, cfg.vol_lookback + 1)
-        start = market.date - timedelta(days=int(need * 1.6) + 30)
+        start = market.date - timedelta(days=need * 2 + 30)
         qualified: list[tuple[str, float, float]] = []
+        cand_by_sym = {}
         for sym in universe:
             try:
                 bars = data_provider.get_history_kline(sym, KlineType.DAY, start, market.date)
@@ -486,16 +559,29 @@ class LeapsMacroSmartRiskStrategy(LeapsSmartRiskStrategy):
                 bars = []
             closes = [float(b.close) for b in (bars or []) if b.close and b.close > 0]
             if len(closes) < need:
+                candidates.append(
+                    {"symbol": sym, "bars": len(closes), "need": need, "status": "insufficient_data"}
+                )
                 continue
             now_px = closes[-1]
             sma = sum(closes[-cfg.trend_sma_period :]) / float(cfg.trend_sma_period)
-            if now_px <= sma:
-                continue
+            above_sma = now_px > sma
             past_px = closes[-1 - cfg.momentum_lookback]
-            if past_px <= 0:
+            mom_ret = (now_px / past_px - 1.0) if past_px > 0 else None
+            entry = {
+                "symbol": sym,
+                "close": round(now_px, 2),
+                "sma": round(sma, 2),
+                "above_sma": above_sma,
+                "mom_ret": round(mom_ret, 4) if mom_ret is not None else None,
+            }
+            if not above_sma:
+                entry["status"] = "below_sma"
+                candidates.append(entry)
                 continue
-            mom_ret = now_px / past_px - 1.0
-            if mom_ret <= 0:
+            if mom_ret is None or mom_ret <= 0:
+                entry["status"] = "neg_momentum"
+                candidates.append(entry)
                 continue
             rets = [
                 closes[i] / closes[i - 1] - 1.0
@@ -508,16 +594,25 @@ class LeapsMacroSmartRiskStrategy(LeapsSmartRiskStrategy):
                 vol = max(math.sqrt(var_r) * math.sqrt(252.0), 0.05)
             else:
                 vol = 0.15
+            entry["vol"] = round(vol, 4)
+            entry["status"] = "qualified_not_top"
+            candidates.append(entry)
+            cand_by_sym[sym] = entry
             qualified.append((sym, mom_ret, vol))
 
         qualified.sort(key=lambda x: x[1], reverse=True)
         selected = qualified[: cfg.top_k]
         if not selected:
-            return {}
+            return {}, candidates
         invest_ratio = len(selected) / float(max(1, cfg.top_k))
         inv_vols = [1.0 / v for _, _, v in selected]
         total_iv = sum(inv_vols)
-        return {sym: invest_ratio * (iv / total_iv) for (sym, _, _), iv in zip(selected, inv_vols)}
+        weights = {sym: invest_ratio * (iv / total_iv) for (sym, _, _), iv in zip(selected, inv_vols)}
+        for sym, w in weights.items():
+            if sym in cand_by_sym:
+                cand_by_sym[sym]["status"] = "selected"
+                cand_by_sym[sym]["weight"] = round(w, 4)
+        return weights, candidates
 
     def _busdays_since_last_rebalance(self, current_date: Any) -> int | None:
         if self._last_rebalance_date is None:

@@ -608,6 +608,47 @@ class LiveStrategyExecutor:
         return ctx
 
     @staticmethod
+    def _format_safe_haven_summary(ctx: dict[str, Any]) -> str:
+        """Build a concise Chinese clause describing the all-weather safe-haven sleeve status."""
+        sh = ctx.get("safe_haven_sweep")
+        if not isinstance(sh, dict) or not sh:
+            return ""
+        bp = sh.get("budget_pct")
+        bp_str = f"({float(bp):.0%})" if bp is not None else ""
+
+        if sh.get("funded_core_leaps"):
+            return f"稳健层{bp_str}: 减仓为 QQQ LEAPS 腾出资金"
+
+        held = sh.get("held") or {}
+        if sh.get("rebalance_due") is False:
+            bd = sh.get("busdays_since_rebalance")
+            freq = sh.get("rebalance_frequency")
+            if bd is not None and freq:
+                cd_str = f"月度冷却 {bd}/{freq} 交易日"
+            elif freq:
+                cd_str = f"非调仓日(每 {freq} 日)"
+            else:
+                cd_str = "非调仓日"
+            if held:
+                h_str = "/".join(f"{k}×{v}" for k, v in held.items())
+                return f"稳健层{bp_str}: 持有 {h_str}（{cd_str}）"
+            return f"稳健层{bp_str}: 暂无持仓/退回 SHV（{cd_str}）"
+
+        if sh.get("rebalance_due") is True:
+            weights = sh.get("weights") or {}
+            orders = int(sh.get("orders", 0) or 0)
+            if weights:
+                w_str = "/".join(f"{k}:{float(v):.0%}" for k, v in weights.items())
+                if orders == 0 and held:
+                    return f"稳健层{bp_str}: 目标 {w_str}（已持有且未超死区，维持不变）"
+                return f"稳健层{bp_str}: 目标 {w_str}"
+            n_univ = len(sh.get("universe") or [])
+            univ_str = f"{n_univ} 资产均未达标" if n_univ else "无达标资产"
+            return f"稳健层{bp_str}: {univ_str}，退回 SHV"
+
+        return ""
+
+    @staticmethod
     def _summarize_decision(
         ctx: dict[str, Any],
         signals_generated: int,
@@ -616,6 +657,27 @@ class LiveStrategyExecutor:
         risk_filtered_reasons: list[str],
     ) -> str:
         """Produce a 1-sentence Chinese summary explaining why orders ran or were skipped."""
+        base = LiveStrategyExecutor._summarize_core_decision(
+            ctx=ctx,
+            signals_generated=signals_generated,
+            final_signals=final_signals,
+            orders_planned=orders_planned,
+            risk_filtered_reasons=risk_filtered_reasons,
+        )
+        sh_clause = LiveStrategyExecutor._format_safe_haven_summary(ctx)
+        if sh_clause and "SafeHaven" not in base and "稳健层" not in base:
+            return f"{base}；{sh_clause}"
+        return base
+
+    @staticmethod
+    def _summarize_core_decision(
+        ctx: dict[str, Any],
+        signals_generated: int,
+        final_signals: list[Signal],
+        orders_planned: int,
+        risk_filtered_reasons: list[str],
+    ) -> str:
+        """Core engine decision summary (QQQ LEAPS / general strategy)."""
         if orders_planned > 0 and final_signals:
             reasons = [s.reason for s in final_signals if s.reason]
             eg = ctx.get("execution_guard") or {}

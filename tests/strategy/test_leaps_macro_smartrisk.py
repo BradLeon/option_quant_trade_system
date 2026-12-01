@@ -674,7 +674,7 @@ def test_leaps_smartrisk_allweather_live_registration_symbols_and_risk_config():
     for expected_sym in ("QQQ", "SHV", "GLD", "XLE", "UUP"):
         assert expected_sym in exec_obj._symbols
 
-    # 飞书卡片应包含全天候稳健层信息
+    # 飞书卡片应包含全天候稳健层与逐标的候选评分明细
     from datetime import datetime
     res = LiveExecutionResult(
         timestamp=datetime(2026, 12, 1, 23, 0, 0),
@@ -685,12 +685,17 @@ def test_leaps_smartrisk_allweather_live_registration_symbols_and_risk_config():
         portfolio_state=SimpleNamespace(nlv=1_000_000.0, cash=100_000.0, margin_used=0.0, position_count=0, positions=[]),
         trace=ExecutionLog(),
         strategy_context={
-            "decision_summary": "维持持仓",
+            "decision_summary": "维持持仓；稳健层(25%): 目标 GLD:100%",
             "safe_haven_sweep": {
                 "mode": "cross_asset",
                 "budget_pct": 0.25,
                 "weights": {"GLD": 1.0},
                 "rebalance_due": True,
+                "candidates": [
+                    {"symbol": "GLD", "close": 434.2, "sma": 370.0, "above_sma": True, "mom_ret": 0.284, "vol": 0.16, "status": "selected", "weight": 1.0},
+                    {"symbol": "XLE", "close": 57.1, "sma": 52.0, "above_sma": True, "mom_ret": 0.192, "vol": 0.21, "status": "qualified_not_top"},
+                    {"symbol": "UUP", "close": 26.3, "sma": 27.1, "above_sma": False, "mom_ret": -0.031, "status": "below_sma"},
+                ],
             },
         },
     )
@@ -698,3 +703,145 @@ def test_leaps_smartrisk_allweather_live_registration_symbols_and_risk_config():
     card_text = "\n".join(str(el) for el in card["elements"])
     assert "全天候稳健层" in card_text
     assert "GLD:100%" in card_text
+    assert "候选评分" in card_text
+    assert "GLD $434.2>SMA(+28.4%✓)" in card_text
+    assert "UUP $26.3≤SMA(-3.1%✗)" in card_text
+
+
+def test_safe_haven_ibkr_2y_lookback_candidates_and_decision_summary():
+    """实盘数据与日志增强验收：IBKR 2Y 回溯时长、逐标的候选评分（含非调仓日实盘可观测）与决策缘由拼接。"""
+    from src.business.trading.live_executor import LiveStrategyExecutor
+    from src.data.models.stock import KlineBar, KlineType
+    from src.strategy.models import Instrument, InstrumentType, PortfolioState, PositionView
+
+    dt = date(2026, 12, 1)
+    strat = StrategyRegistry.create("leaps_smartrisk_allweather")
+
+    seen_spans: list[tuple[str, int]] = []
+
+    def _make_bars(sym: str, prices: list[float]) -> list[KlineBar]:
+        start_d = dt - timedelta(days=len(prices))
+        return [
+            KlineBar(
+                symbol=sym,
+                timestamp=start_d + timedelta(days=i),
+                ktype=KlineType.DAY,
+                open=p,
+                high=p * 1.01,
+                low=p * 0.99,
+                close=p,
+                volume=1_000_000,
+            )
+            for i, p in enumerate(prices)
+        ]
+
+    # GLD 强势上涨(+40%)，XLE 温和上涨(+15%)，UUP 下跌破 SMA200
+    gld_prices = [100.0 + 0.25 * i for i in range(220)]
+    xle_prices = [100.0 + 0.08 * i for i in range(220)]
+    uup_prices = [100.0 - 0.05 * i for i in range(220)]
+    bar_map = {
+        "GLD": _make_bars("GLD", gld_prices),
+        "XLE": _make_bars("XLE", xle_prices),
+        "UUP": _make_bars("UUP", uup_prices),
+    }
+
+    dp = MagicMock()
+
+    def _get_kline(sym, ktype, start_date, end_date):
+        seen_spans.append((sym, (end_date - start_date).days))
+        return bar_map.get(sym, [])
+
+    dp.get_history_kline.side_effect = _get_kline
+
+    market = MarketSnapshot(
+        date=dt,
+        prices={"QQQ": 640.0, "SHV": 110.0, "GLD": gld_prices[-1], "XLE": xle_prices[-1], "UUP": uup_prices[-1]},
+        vix=17.0,
+    )
+
+    # 1) 验证回溯天数 > 365 天（430天 -> IBKR durationStr="2 Y"）且 3 标的候选评分准确
+    weights, candidates = strat._evaluate_safe_haven_candidates(market, dp, ["GLD", "XLE", "UUP"])
+    assert len(seen_spans) == 3
+    for _, span_days in seen_spans:
+        assert span_days >= 400  # 200 * 2 + 30 = 430 > 365
+    assert weights == {"GLD": 1.0}
+    by_sym = {c["symbol"]: c for c in candidates}
+    assert by_sym["GLD"]["status"] == "selected" and by_sym["GLD"]["above_sma"] is True
+    assert by_sym["XLE"]["status"] == "qualified_not_top" and by_sym["XLE"]["above_sma"] is True
+    assert by_sym["UUP"]["status"] == "below_sma" and by_sym["UUP"]["above_sma"] is False
+
+    # 2) 非调仓日（冷却期内）：回测模式(_live_context_mode=False)不查 K 线，实盘模式(_live_context_mode=True)产出 candidates
+    gld_pos = PositionView(
+        position_id="p_gld",
+        instrument=Instrument(type=InstrumentType.STOCK, underlying="GLD"),
+        quantity=500,
+        entry_price=140.0,
+        entry_date=date(2026, 11, 20),
+        current_price=gld_prices[-1],
+        underlying_price=gld_prices[-1],
+        unrealized_pnl=5000.0,
+    )
+    portfolio = PortfolioState(date=dt, nlv=1_000_000.0, cash=100_000.0, margin_used=0.0, positions=[gld_pos])
+    strat._sh_last_rebalance_date = date(2026, 11, 20)
+    strat._last_signal_detail = {"target_pct": 2.5, "momentum_score": 6}
+    strat.compute_exit_signals = MagicMock(return_value=[])
+    strat.compute_entry_signals = MagicMock(return_value=[])
+
+    dp.get_history_kline.reset_mock()
+    strat._live_context_mode = False
+    strat.generate_signals(market, portfolio, dp)
+    assert dp.get_history_kline.call_count == 0
+
+    strat._live_context_mode = True
+    strat.generate_signals(market, portfolio, dp)
+    assert dp.get_history_kline.call_count == 3
+    sh_ctx = strat._last_signal_detail["safe_haven_sweep"]
+    assert sh_ctx["rebalance_due"] is False
+    assert sh_ctx["held"] == {"GLD": 500}
+    assert len(sh_ctx["candidates"]) == 3
+    assert sh_ctx["target_preview"] == {"GLD": 1.0}
+
+    # 3) LiveStrategyExecutor._summarize_decision 应自动拼接稳健层状态
+    summary_cool = LiveStrategyExecutor._summarize_decision(
+        ctx={
+            "target_pct": 2.5,
+            "execution_guard": {
+                "mode": "slow_add",
+                "current_pct": 2.4,
+                "target_pct": 2.5,
+                "delta_pct": 0.1,
+                "effective_threshold": 0.25,
+                "threshold_triggered": False,
+            },
+            "safe_haven_sweep": sh_ctx,
+        },
+        signals_generated=0,
+        final_signals=[],
+        orders_planned=0,
+        risk_filtered_reasons=[],
+    )
+    assert "维持持仓" in summary_cool
+    assert "稳健层(25%): 持有 GLD×500" in summary_cool
+    assert "月度冷却" in summary_cool
+
+    summary_shv = LiveStrategyExecutor._summarize_decision(
+        ctx={
+            "target_pct": 0.0,
+            "momentum_score": 1,
+            "execution_guard": {"mode": "flat"},
+            "safe_haven_sweep": {
+                "mode": "cross_asset",
+                "universe": ["GLD", "XLE", "UUP"],
+                "budget_pct": 0.25,
+                "weights": {},
+                "rebalance_due": True,
+                "orders": 0,
+            },
+        },
+        signals_generated=0,
+        final_signals=[],
+        orders_planned=0,
+        risk_filtered_reasons=[],
+    )
+    assert "空仓观望" in summary_shv
+    assert "稳健层(25%): 3 资产均未达标，退回 SHV" in summary_shv
