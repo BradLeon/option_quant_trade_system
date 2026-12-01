@@ -86,7 +86,7 @@ class StudioService:
         target = max(passed, key=lambda x: x["calmar"]) if passed else exps[0]
         return target.get("diagnostic")
 
-    def propose_new_round(self, max_candidates: int = 4) -> list[dict[str, Any]]:
+    def propose_new_round(self, max_candidates: int = 5) -> list[dict[str, Any]]:
         round_num = self._next_round_num()
         ref_dict = self._latest_reference_diag_dict()
 
@@ -99,6 +99,11 @@ class StudioService:
         prompt = self.generator.build_proposal_prompt(ctx, max_candidates=max_candidates)
         raw_items = self.generator._adapter.propose_candidates(prompt, ctx, max_candidates=max_candidates)
         specs = self.generator.parse_candidates(raw_items, round_num=round_num)
+        self._last_propose_meta = {
+            "brain_source": getattr(self.generator._adapter, "last_source", "heuristic"),
+            "llm_error": getattr(self.generator._adapter, "last_error", ""),
+            "count": len(specs),
+        }
         if specs:
             self.memory.save_proposals(specs, proposal_status="PENDING")
             self._sync_static_snapshot()
@@ -300,8 +305,17 @@ def run_studio_server(
             try:
                 body = self._read_json()
                 if self.path == "/api/propose":
-                    items = service.propose_new_round(max_candidates=int(body.get("max_candidates", 4)))
-                    self._send_json(HTTPStatus.OK, {"proposals": items})
+                    items = service.propose_new_round(max_candidates=int(body.get("max_candidates", 5)))
+                    meta = getattr(service, "_last_propose_meta", {}) or {}
+                    self._send_json(
+                        HTTPStatus.OK,
+                        {
+                            "proposals": items,
+                            "count": len(items),
+                            "brain_source": meta.get("brain_source", "heuristic"),
+                            "llm_error": meta.get("llm_error", ""),
+                        },
+                    )
                 elif self.path == "/api/add-proposal":
                     item = service.add_custom_proposal(body)
                     self._send_json(HTTPStatus.OK, {"proposal": item})

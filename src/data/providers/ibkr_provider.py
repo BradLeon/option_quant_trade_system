@@ -1555,13 +1555,12 @@ class IBKRProvider(DataProvider, AccountProvider):
                         urllib.request.build_opener(urllib.request.ProxyHandler({})),
                     ]
                     if not os.environ.get("HTTPS_PROXY") and not os.environ.get("HTTP_PROXY"):
-                        openers.append(
-                            urllib.request.build_opener(
-                                urllib.request.ProxyHandler(
-                                    {"http": "http://127.0.0.1:7897", "https": "http://127.0.0.1:7897"}
+                        for proxy_url in ("http://127.0.0.1:10080", "http://127.0.0.1:7897"):
+                            openers.append(
+                                urllib.request.build_opener(
+                                    urllib.request.ProxyHandler({"http": proxy_url, "https": proxy_url})
                                 )
                             )
-                        )
                     payload = None
                     for opener in openers:
                         try:

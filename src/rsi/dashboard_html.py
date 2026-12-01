@@ -1842,10 +1842,48 @@ async function triggerPropose() {{
     alert("当前为离线快照，请在终端运行：\\n.venv/bin/python -m src.rsi.cli propose\\n或启动交互模式：.venv/bin/python -m src.rsi.cli studio");
     return;
   }}
+  const btn = document.getElementById("btnPropose");
+  const banner = document.getElementById("jobBanner");
+  const jobText = document.getElementById("jobText");
+  const origLabel = btn ? btn.textContent : "";
+  if (btn) {{ btn.disabled = true; btn.textContent = "⏳ 大脑思考中..."; }}
+  if (banner && jobText) {{
+    banner.classList.add("show");
+    jobText.textContent = "🧠 正在调用大脑分析错题本并生成新一轮候选（LLM 推理可能需要 10~60 秒）...";
+  }}
   try {{
-    await apiPost("/api/propose", {{ max_candidates: 4 }});
+    const res = await apiPost("/api/propose", {{ max_candidates: 5 }});
     await refreshState();
-  }} catch (err) {{ alert(err.message); }}
+    const cnt = Number(res.count ?? (res.proposals || []).length);
+    const src = res.brain_source || "";
+    const err = res.llm_error || "";
+    if (cnt === 0) {{
+      const detail = err
+        ? `LLM 调用失败：${{err}}\\n已降级到离线种子库，但离线库 15 个预设种子已全部试验完毕（去重后为 0）。\\n请检查 LLM 额度/网络，或点击「手动新增提案」/在终端用 --focus 指定新方向。`
+        : "所有候选均与历史实验重复（去重后为 0），可点击「手动新增提案」或指定新研究方向。";
+      if (banner && jobText) {{
+        banner.classList.add("show");
+        jobText.textContent = `⚠️ 本次未生成新候选：${{err || "候选已全部试验完毕"}}`;
+      }}
+      alert(detail);
+    }} else if (src === "fallback" && err) {{
+      if (banner && jobText) {{
+        banner.classList.add("show");
+        jobText.textContent = `⚠️ LLM 失败（${{err.slice(0, 120)}}），已降级离线库生成 ${{cnt}} 个候选`;
+      }}
+    }} else if (banner && jobText) {{
+      banner.classList.add("show");
+      jobText.textContent = `✅ 大脑已生成 ${{cnt}} 个新一轮候选提案（来源: ${{src || "llm"}}）`;
+    }}
+  }} catch (err) {{
+    if (banner && jobText) {{
+      banner.classList.add("show");
+      jobText.textContent = `❌ 生成提案失败：${{err.message}}`;
+    }}
+    alert(err.message);
+  }} finally {{
+    if (btn) {{ btn.disabled = false; btn.textContent = origLabel || "✨ 让大脑生成新一轮候选"; }}
+  }}
 }}
 
 async function runSelectedProposals() {{

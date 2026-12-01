@@ -131,7 +131,7 @@ class OpenAICompatibleBrainAdapter:
         api_key: str | None = None,
         base_url: str | None = None,
         model: str | None = None,
-        timeout: float = 60.0,
+        timeout: float | None = None,
     ) -> None:
         _load_dotenv_if_present()
         if api_key:
@@ -160,7 +160,34 @@ class OpenAICompatibleBrainAdapter:
             self._api_key = ""
             self._base_url = (base_url or os.environ.get("RSI_LLM_BASE_URL", "https://api.openai.com/v1")).rstrip("/")
             self._model = model or os.environ.get("RSI_LLM_MODEL", "gpt-4o-mini")
+        if timeout is None:
+            try:
+                timeout = float(os.environ.get("RSI_LLM_TIMEOUT", "90"))
+            except ValueError:
+                timeout = 90.0
         self._timeout = timeout
+        self.last_source: str = "llm"
+        self.last_error: str = ""
+
+    def _build_openers(self) -> list[urllib.request.OpenerDirector]:
+        """构造网络 opener 列表：优先使用环境变量代理，未配置时自动兜底本机常见代理端口（10080 / 7897）。"""
+        has_env_proxy = bool(
+            os.environ.get("HTTPS_PROXY")
+            or os.environ.get("https_proxy")
+            or os.environ.get("HTTP_PROXY")
+            or os.environ.get("http_proxy")
+        )
+        if has_env_proxy:
+            return [urllib.request.build_opener()]
+        # 无环境变量代理时，优先尝试本机代理端口（10080 为默认，7897 次之），最后回退直连
+        custom_proxy = (os.environ.get("RSI_LLM_PROXY") or "").strip()
+        proxy_urls = [p for p in [custom_proxy, "http://127.0.0.1:10080", "http://127.0.0.1:7897"] if p]
+        openers = [
+            urllib.request.build_opener(urllib.request.ProxyHandler({"http": pu, "https": pu}))
+            for pu in dict.fromkeys(proxy_urls)
+        ]
+        openers.append(urllib.request.build_opener(urllib.request.ProxyHandler({})))
+        return openers
 
     def _chat(self, system_prompt: str, user_prompt: str, json_mode: bool = False) -> str:
         if not self._api_key:
@@ -186,17 +213,24 @@ class OpenAICompatibleBrainAdapter:
             },
             method="POST",
         )
-        try:
-            with urllib.request.urlopen(req, timeout=self._timeout) as resp:
-                data = json.loads(resp.read().decode("utf-8"))
-            return str(data["choices"][0]["message"]["content"])
-        except urllib.error.HTTPError as exc:
-            err_body = ""
+        last_net_err: Exception | None = None
+        for opener in self._build_openers():
             try:
-                err_body = exc.read().decode("utf-8", errors="ignore")[:500]
-            except Exception:
-                pass
-            raise RuntimeError(f"HTTP {exc.code} ({self._model}): {err_body or exc.reason}") from exc
+                with opener.open(req, timeout=self._timeout) as resp:
+                    data = json.loads(resp.read().decode("utf-8"))
+                return str(data["choices"][0]["message"]["content"])
+            except urllib.error.HTTPError as exc:
+                # 服务端已明确响应 HTTP 状态码（如 400/401/429），无需换代理重试
+                err_body = ""
+                try:
+                    err_body = exc.read().decode("utf-8", errors="ignore")[:500]
+                except Exception:
+                    pass
+                raise RuntimeError(f"HTTP {exc.code} ({self._model}): {err_body or exc.reason}") from exc
+            except Exception as exc:
+                last_net_err = exc
+                continue
+        raise RuntimeError(f"Network/proxy error ({self._model}): {last_net_err}") from last_net_err
 
     def propose_candidates(
         self,
@@ -204,6 +238,8 @@ class OpenAICompatibleBrainAdapter:
         context: dict[str, Any],
         max_candidates: int = 3,
     ) -> list[dict[str, Any]]:
+        self.last_source = "llm"
+        self.last_error = ""
         try:
             raw = self._chat(
                 system_prompt=(
@@ -217,8 +253,11 @@ class OpenAICompatibleBrainAdapter:
             items = parsed.get("candidates", parsed if isinstance(parsed, list) else [])
             if items:
                 return list(items)[:max_candidates]
+            self.last_error = "LLM 返回空候选列表"
         except Exception as exc:
+            self.last_error = str(exc)
             logger.warning(f"LLM API propose failed ({exc}); falling back to DiagnosticGuidedBrainAdapter.")
+        self.last_source = "fallback"
         return DiagnosticGuidedBrainAdapter().propose_candidates(prompt, context, max_candidates=max_candidates)
 
     def reflect_round(self, prompt: str, round_payload: dict[str, Any]) -> str:
