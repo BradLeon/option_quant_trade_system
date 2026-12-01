@@ -845,3 +845,40 @@ def test_safe_haven_ibkr_2y_lookback_candidates_and_decision_summary():
     )
     assert "空仓观望" in summary_shv
     assert "稳健层(25%): 3 资产均未达标，退回 SHV" in summary_shv
+
+    # 4) 回归测试：账户同时持有 SGOV(排在前面且无 market 报价) 和 SHV 时，应正确识别 SHV 市值并发出稳健层买入 + SHV 卖出
+    sgov_pos = PositionView(
+        position_id="p_sgov",
+        instrument=Instrument(type=InstrumentType.STOCK, underlying="SGOV"),
+        quantity=100,
+        entry_price=100.0,
+        entry_date=date(2026, 1, 2),
+        current_price=100.0,
+        underlying_price=100.0,
+        unrealized_pnl=0.0,
+    )
+    shv_pos = PositionView(
+        position_id="p_shv",
+        instrument=Instrument(type=InstrumentType.STOCK, underlying="SHV"),
+        quantity=9000,
+        entry_price=110.0,
+        entry_date=date(2026, 1, 2),
+        current_price=110.0,
+        underlying_price=110.0,
+        unrealized_pnl=0.0,
+    )
+    strat2 = StrategyRegistry.create("leaps_smartrisk_allweather")
+    strat2._live_context_mode = True
+    strat2._last_signal_detail = {"target_pct": 0.0, "momentum_score": 1}
+    strat2.compute_exit_signals = MagicMock(return_value=[])
+    strat2.compute_entry_signals = MagicMock(return_value=[])
+    port_sgov_shv = PortfolioState(
+        date=dt, nlv=1_050_000.0, cash=50_000.0, margin_used=0.0, positions=[sgov_pos, shv_pos]
+    )
+    sigs_multi_cash = strat2.generate_signals(market, port_sgov_shv, dp)
+    sh_buys = [s for s in sigs_multi_cash if s.instrument.symbol == "GLD" and s.target_quantity > 0]
+    shv_sells = [s for s in sigs_multi_cash if s.instrument.symbol == "SHV" and s.target_quantity < 0]
+    assert len(sh_buys) == 1
+    assert sh_buys[0].instrument.lot_size == 1
+    assert len(shv_sells) == 1
+    assert abs(strat2._last_signal_detail["safe_haven_sweep"]["deployable_idle_pct"] - 0.25) < 0.01

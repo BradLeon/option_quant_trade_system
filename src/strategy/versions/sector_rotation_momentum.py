@@ -211,7 +211,7 @@ class SectorRotationMomentumStrategy(BacktestStrategy):
                     signals.append(
                         Signal(
                             type=SignalType.ENTRY,
-                            instrument=Instrument(type=InstrumentType.STOCK, underlying=sym),
+                            instrument=Instrument(type=InstrumentType.STOCK, underlying=sym, lot_size=1),
                             target_quantity=buy_qty,
                             reason=f"SectorRotation buy {sym} -> {w:.1%}",
                             quote_price=price,

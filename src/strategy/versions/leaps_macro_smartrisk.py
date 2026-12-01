@@ -202,11 +202,30 @@ class LeapsMacroSmartRiskStrategy(LeapsSmartRiskStrategy):
             if px > 0:
                 leaps_cash_needed += abs(s.target_quantity) * px * s.instrument.lot_size
 
+        # 优先匹配策略自身配置的现金等价物标的（如 SHV），避免账户同时持有少量 SGOV 时
+        # next(...) 误选中未拉取报价的 SGOV 导致 shv_mv=0、稳健层预算被误判为 0%！
+        cash_sym = (
+            str(getattr(self._cash_sweep_config, "instrument_symbol", "SHV")).upper()
+            if getattr(self, "_cash_sweep_config", None) is not None
+            else "SHV"
+        )
+        cash_equiv_positions = [
+            p for p in core_positions if p.instrument.is_stock and p.is_cash_equivalent
+        ]
         shv_pos = next(
-            (p for p in core_positions if p.instrument.is_stock and p.is_cash_equivalent),
+            (p for p in cash_equiv_positions if p.instrument.symbol.upper() == cash_sym),
             None,
         )
-        shv_px = market.get_price_or_zero(shv_pos.instrument.symbol) if shv_pos else 0.0
+        if shv_pos is None and cash_equiv_positions:
+            shv_pos = max(
+                cash_equiv_positions,
+                key=lambda p: p.quantity * (market.get_price_or_zero(p.instrument.symbol) or p.current_price or 0.0),
+            )
+        shv_px = (
+            (market.get_price_or_zero(shv_pos.instrument.symbol) or shv_pos.current_price or 0.0)
+            if shv_pos
+            else 0.0
+        )
         shv_mv = (shv_pos.quantity * shv_px) if (shv_pos and shv_px > 0) else 0.0
         shv_sell_already = sum(
             abs(s.target_quantity) * shv_px for s in shv_exits if shv_px > 0
@@ -393,7 +412,7 @@ class LeapsMacroSmartRiskStrategy(LeapsSmartRiskStrategy):
                     sh_entries.append(
                         Signal(
                             type=SignalType.ENTRY,
-                            instrument=Instrument(type=InstrumentType.STOCK, underlying=sym),
+                            instrument=Instrument(type=InstrumentType.STOCK, underlying=sym, lot_size=1),
                             target_quantity=buy_qty,
                             reason=f"SafeHaven({sh_cfg.mode}) buy {sym} -> {w:.0%} of budget",
                             quote_price=px,
@@ -402,7 +421,7 @@ class LeapsMacroSmartRiskStrategy(LeapsSmartRiskStrategy):
                     )
                     sh_buy_needed += buy_qty * px
 
-        # 若买入避险 ETF 需要从 SHV 腾出资金，补发 SHV 卖出并抑制同日 SHV 买入防对倒
+        # 若买入避险 ETF 需要从 SHV 腾出资金，补发 SHV 卖出（合并已有 SHV 卖出防拆单）并抑制同日 SHV 买入防对倒
         if sh_buy_needed > 0:
             cash_after_core = portfolio.cash + shv_sell_already + sh_sell_proceeds - leaps_cash_needed
             shv_need = sh_buy_needed + 0.07 * nlv - cash_after_core
@@ -410,17 +429,33 @@ class LeapsMacroSmartRiskStrategy(LeapsSmartRiskStrategy):
                 rem_shv_qty = shv_pos.quantity - sum(abs(s.target_quantity) for s in shv_exits)
                 sell_shv_qty = min(rem_shv_qty, int(math.ceil(shv_need / shv_px)))
                 if sell_shv_qty > 0:
-                    extra_shv_exits.append(
-                        Signal(
-                            type=SignalType.EXIT,
-                            instrument=shv_pos.instrument,
-                            target_quantity=-sell_shv_qty,
-                            reason=f"SHV exit to fund SafeHaven({sh_cfg.mode})",
-                            position_id=shv_pos.position_id,
-                            priority=7,
-                            metadata={"is_cash_equivalent": True},
-                        )
+                    existing_idx = next(
+                        (
+                            i for i, s in enumerate(shv_exits)
+                            if s.instrument.symbol.upper() == shv_pos.instrument.symbol.upper()
+                        ),
+                        None,
                     )
+                    if existing_idx is not None:
+                        prev = shv_exits[existing_idx]
+                        shv_exits[existing_idx] = replace(
+                            prev,
+                            target_quantity=prev.target_quantity - sell_shv_qty,
+                            priority=max(prev.priority, 7),
+                            reason=f"{prev.reason} + fund SafeHaven({sh_cfg.mode})",
+                        )
+                    else:
+                        extra_shv_exits.append(
+                            Signal(
+                                type=SignalType.EXIT,
+                                instrument=shv_pos.instrument,
+                                target_quantity=-sell_shv_qty,
+                                reason=f"SHV exit to fund SafeHaven({sh_cfg.mode})",
+                                position_id=shv_pos.position_id,
+                                priority=7,
+                                metadata={"is_cash_equivalent": True},
+                            )
+                        )
             # 当日已有避险 ETF 买入，跳过同日 SHV 买入避免资金争夺
             shv_entries = []
 

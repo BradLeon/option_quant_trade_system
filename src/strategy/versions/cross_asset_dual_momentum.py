@@ -226,7 +226,7 @@ class CrossAssetDualMomentumStrategy(BacktestStrategy):
                     signals.append(
                         Signal(
                             type=SignalType.ENTRY,
-                            instrument=Instrument(type=InstrumentType.STOCK, underlying=sym),
+                            instrument=Instrument(type=InstrumentType.STOCK, underlying=sym, lot_size=1),
                             target_quantity=buy_qty,
                             reason=f"CrossAsset allocate {sym} -> target {w:.1%}",
                             quote_price=price,
