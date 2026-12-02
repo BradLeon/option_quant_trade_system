@@ -655,6 +655,8 @@ def test_leaps_smartrisk_allweather_live_registration_symbols_and_risk_config():
     assert sh.mode == "cross_asset"
     assert sh.resolved_universe() == ["GLD", "XLE", "UUP"]
     assert sh.dedicated_budget_pct == 0.25
+    assert sh.momentum_lookbacks == [63, 126, 252]
+    assert sh.momentum_weights is None
     assert sh.top_k == 1
     assert sh.rebalance_frequency == 21
     assert sh.min_trade_pct == 0.08
@@ -735,10 +737,10 @@ def test_safe_haven_ibkr_2y_lookback_candidates_and_decision_summary():
             for i, p in enumerate(prices)
         ]
 
-    # GLD 强势上涨(+40%)，XLE 温和上涨(+15%)，UUP 下跌破 SMA200
-    gld_prices = [100.0 + 0.25 * i for i in range(220)]
-    xle_prices = [100.0 + 0.08 * i for i in range(220)]
-    uup_prices = [100.0 - 0.05 * i for i in range(220)]
+    # GLD 强势上涨，XLE 温和上涨，UUP 下跌破 SMA200（>= 253 bars 以覆盖 [63, 126, 252] 多周期动量）
+    gld_prices = [100.0 + 0.25 * i for i in range(270)]
+    xle_prices = [100.0 + 0.08 * i for i in range(270)]
+    uup_prices = [100.0 - 0.05 * i for i in range(270)]
     bar_map = {
         "GLD": _make_bars("GLD", gld_prices),
         "XLE": _make_bars("XLE", xle_prices),
@@ -759,11 +761,11 @@ def test_safe_haven_ibkr_2y_lookback_candidates_and_decision_summary():
         vix=17.0,
     )
 
-    # 1) 验证回溯天数 > 365 天（430天 -> IBKR durationStr="2 Y"）且 3 标的候选评分准确
+    # 1) 验证回溯天数 > 365 天（536天 -> IBKR durationStr="2 Y"）且 3 标的候选评分准确
     weights, candidates = strat._evaluate_safe_haven_candidates(market, dp, ["GLD", "XLE", "UUP"])
     assert len(seen_spans) == 3
     for _, span_days in seen_spans:
-        assert span_days >= 400  # 200 * 2 + 30 = 430 > 365
+        assert span_days >= 500  # 253 * 2 + 30 = 536 > 365 -> IBKR "2 Y"
     assert weights == {"GLD": 1.0}
     by_sym = {c["symbol"]: c for c in candidates}
     assert by_sym["GLD"]["status"] == "selected" and by_sym["GLD"]["above_sma"] is True
@@ -882,3 +884,111 @@ def test_safe_haven_ibkr_2y_lookback_candidates_and_decision_summary():
     assert sh_buys[0].instrument.lot_size == 1
     assert len(shv_sells) == 1
     assert abs(strat2._last_signal_detail["safe_haven_sweep"]["deployable_idle_pct"] - 0.25) < 0.01
+
+
+def test_round09_multi_horizon_momentum_and_stateless_chandelier_exit():
+    """Round 09 验收：多周期等权动量 [63,126,252]、无状态 Chandelier ATR 吊灯止损免冷却与 Gate3 ±15% 扰动。"""
+    from src.data.models.stock import KlineBar, KlineType
+    from src.rsi.gatekeeper import _perturb_strategy_kwargs
+    from src.strategy.models import Instrument, InstrumentType, PortfolioState, PositionView
+
+    dt = date(2026, 12, 1)
+
+    def _make_bars(sym: str, prices: list[float], spread: float = 0.005) -> list[KlineBar]:
+        start_d = dt - timedelta(days=len(prices))
+        return [
+            KlineBar(
+                symbol=sym,
+                timestamp=start_d + timedelta(days=i),
+                ktype=KlineType.DAY,
+                open=p,
+                high=p * (1.0 + spread),
+                low=p * (1.0 - spread),
+                close=p,
+                volume=1_000_000,
+            )
+            for i, p in enumerate(prices)
+        ]
+
+    # 1) 多周期动量 [63, 126, 252] 选出趋势更稳健的资产（需要 >= 253 bars）
+    gld_up = [100.0 + 0.30 * i for i in range(270)]
+    xle_flat = [100.0 + 0.05 * i for i in range(270)]
+    uup_down = [100.0 - 0.02 * i for i in range(270)]
+    dp = MagicMock()
+    dp.get_history_kline.side_effect = lambda sym, ktype, s, e: {
+        "GLD": _make_bars("GLD", gld_up),
+        "XLE": _make_bars("XLE", xle_flat),
+        "UUP": _make_bars("UUP", uup_down),
+    }.get(sym, [])
+
+    strat = StrategyRegistry.create(
+        "leaps_smartrisk_real_rate",
+        safe_haven_sweep={
+            "enabled": True,
+            "mode": "cross_asset",
+            "universe": ["GLD", "XLE", "UUP"],
+            "dedicated_budget_pct": 0.25,
+            "momentum_lookbacks": [63, 126, 252],
+            "trend_sma_period": 200,
+            "top_k": 1,
+            "rebalance_frequency": 21,
+            "min_trade_pct": 0.08,
+            "chandelier_atr_mult": 3.0,
+            "chandelier_high_lookback": 63,
+            "chandelier_atr_period": 20,
+        },
+    )
+    market = MarketSnapshot(
+        date=dt,
+        prices={"QQQ": 640.0, "SHV": 110.0, "GLD": gld_up[-1], "XLE": xle_flat[-1], "UUP": uup_down[-1]},
+        vix=18.0,
+    )
+    weights, cands = strat._evaluate_safe_haven_candidates(market, dp, ["GLD", "XLE", "UUP"])
+    assert weights == {"GLD": 1.0}
+    assert {c["symbol"]: c["status"] for c in cands}["GLD"] == "selected"
+
+    # 2) 无状态吊灯止损：持仓 GLD 刚买入 3 天（仍在 21 天冷却期内），但突发回撤超过 3×ATR(20) -> 绕过冷却立即清仓并切换
+    gld_drop = [100.0 + 0.30 * i for i in range(260)] + [178.0] * 9 + [160.0]  # 近高 178 -> 160，远超 3×ATR
+    dp_drop = MagicMock()
+    dp_drop.get_history_kline.side_effect = lambda sym, ktype, s, e: {
+        "GLD": _make_bars("GLD", gld_drop, spread=0.005),
+        "XLE": _make_bars("XLE", xle_flat),
+        "UUP": _make_bars("UUP", uup_down),
+    }.get(sym, [])
+    assert strat._is_chandelier_stopped("GLD", market, dp_drop) is True
+    assert strat._is_chandelier_stopped("XLE", market, dp_drop) is False
+
+    gld_pos = PositionView(
+        position_id="p_gld",
+        instrument=Instrument(type=InstrumentType.STOCK, underlying="GLD", lot_size=1),
+        quantity=1500,
+        entry_price=175.0,
+        entry_date=date(2026, 11, 25),
+        current_price=160.0,
+        underlying_price=160.0,
+        unrealized_pnl=-22500.0,
+    )
+    portfolio = PortfolioState(date=dt, nlv=1_000_000.0, cash=200_000.0, margin_used=0.0, positions=[gld_pos])
+    market_drop = MarketSnapshot(
+        date=dt,
+        prices={"QQQ": 640.0, "SHV": 110.0, "GLD": 160.0, "XLE": xle_flat[-1], "UUP": uup_down[-1]},
+        vix=18.0,
+    )
+    strat._sh_last_rebalance_date = date(2026, 11, 25)  # 仅过 4 交易日 < 21 冷却
+    strat._last_signal_detail = {"target_pct": 0.0, "momentum_score": 1}
+    strat.compute_exit_signals = MagicMock(return_value=[])
+    strat.compute_entry_signals = MagicMock(return_value=[])
+
+    sigs = strat.generate_signals(market_drop, portfolio, dp_drop)
+    gld_exits = [s for s in sigs if s.instrument.symbol == "GLD" and s.target_quantity < 0]
+    xle_entries = [s for s in sigs if s.instrument.symbol == "XLE" and s.target_quantity > 0]
+    assert len(gld_exits) == 1 and gld_exits[0].target_quantity == -1500
+    assert len(xle_entries) == 1 and xle_entries[0].instrument.lot_size == 1
+
+    # 3) Gate 3 ±15% 高原扰动同时覆盖 momentum_lookbacks 与 chandelier_atr_mult
+    p_tight = _perturb_strategy_kwargs(
+        {"safe_haven_sweep": {"enabled": True, "momentum_lookbacks": [63, 126, 252], "chandelier_atr_mult": 3.0}},
+        0.85,
+    )["safe_haven_sweep"]
+    assert p_tight["momentum_lookbacks"] == [54, 107, 214]
+    assert p_tight["chandelier_atr_mult"] == 2.55

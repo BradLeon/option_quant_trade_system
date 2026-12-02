@@ -1,10 +1,10 @@
-# leaps_smartrisk_allweather — RSI Round 08 优胜策略 (r08_clean_gld_xle_uup_top1_bud25) 实盘/Paper 风控覆盖
+# leaps_smartrisk_allweather — RSI Round 09 优胜策略 (r09_aw_multi_mom_63_126_252) 实盘/Paper 风控覆盖
 #
-# 继承 base_option_strategy.yaml，在 leaps_smartrisk_real_rate 基础上支持 25% 独立预算全天候非股 ETF 稳健层。
+# 继承 base_option_strategy.yaml，在 leaps_smartrisk_real_rate 基础上支持 25% 独立预算全天候非股 ETF 多周期动量稳健层。
 #
 # 策略特征:
 # - 进攻层：QQQ LEAPS Call（3-Tier SmartRisk + P0 快减仓免冷却 + FRED DFII10 实际利率刹车，上限 3.0x）
-# - 稳健层：25% NLV 独立预算全天候 3 资产 Top-1（GLD 黄金 / XLE 能源 / UUP 美元，126d动量 + SMA200，月度 + 8%死区）
+# - 稳健层：25% NLV 独立预算全天候 3 资产 Top-1（GLD 黄金 / XLE 能源 / UUP 美元，等权[63/126/252]动量 + SMA200，月度 + 8%死区）
 # - 现金锚：SHV 短期美债 + >= 8% 现金缓冲
 # - 无 naked short，无保证金爆仓风险；实盘在线数据：IBKR (+Yahoo VIX3M 兜底) + FRED API (DFII10)
 

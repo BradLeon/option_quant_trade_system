@@ -220,8 +220,14 @@ def _perturb_strategy_kwargs(kwargs: dict[str, Any], factor: float) -> dict[str,
             sh["target_vol"] = round(min(0.35, max(0.04, float(sh["target_vol"]) * factor)), 4)
         if "momentum_lookback" in sh and sh["momentum_lookback"] is not None:
             sh["momentum_lookback"] = max(15, int(round(float(sh["momentum_lookback"]) * factor)))
+        if "momentum_lookbacks" in sh and isinstance(sh["momentum_lookbacks"], list) and sh["momentum_lookbacks"]:
+            sh["momentum_lookbacks"] = [
+                max(15, int(round(float(lb) * factor))) for lb in sh["momentum_lookbacks"]
+            ]
         if "trend_sma_period" in sh and sh["trend_sma_period"] is not None:
             sh["trend_sma_period"] = max(40, int(round(float(sh["trend_sma_period"]) * factor)))
+        if "chandelier_atr_mult" in sh and sh["chandelier_atr_mult"] is not None:
+            sh["chandelier_atr_mult"] = round(max(1.5, float(sh["chandelier_atr_mult"]) * factor), 3)
 
     # 兼容多资产 / 行业轮动 / CTA 等扁平参数策略的 ±15% 高原扰动
     for flat_int_key, min_v in (

@@ -95,6 +95,12 @@ class SafeHavenSweepConfig:
     # 调仓频率与死区（交易日）
     rebalance_frequency: int = 21
     min_trade_pct: float = 0.06                         # 偏离超过账户 NLV 6% 才调仓，过滤琐碎小单
+    # Round 09 精简增强（默认全部关闭，保持 leaps_smartrisk_allweather 100% 等价）
+    momentum_lookbacks: list[int] | None = None         # 多周期动量窗口（如 [63, 126, 252]，消除单点基期效应）
+    momentum_weights: list[float] | None = None         # 对应权重（默认 None = 严格等权，零魔法参数）
+    chandelier_atr_mult: float | None = None            # 无状态波动率自适应吊灯止损倍数（如 3.0 = 63日高点回撤 >= 3×ATR20 立即免冷却快出）
+    chandelier_high_lookback: int = 63                  # 吊灯止损滚动高点窗口（默认 63 交易日 ≈ 1 季度，完全无状态）
+    chandelier_atr_period: int = 20                     # 吊灯止损 ATR 周期（默认 20 交易日）
 
     def resolved_universe(self) -> list[str]:
         if self.universe:
@@ -323,12 +329,23 @@ class LeapsMacroSmartRiskStrategy(LeapsSmartRiskStrategy):
             except Exception:
                 sh_busdays = None
 
+        # 无状态波动率自适应吊灯止损（Chandelier Exit）：
+        # 仅当显式配置 chandelier_atr_mult 时生效，对当前持仓按过去 chandelier_high_lookback 日滚动高点
+        # 回撤 >= mult × ATR(chandelier_atr_period) 立即免 21 日冷却触发离场/切换，重启零丢失。
+        fast_exit_syms: set[str] = set()
+        if sh_positions and sh_cfg.chandelier_atr_mult is not None and sh_cfg.chandelier_atr_mult > 0:
+            for p in sh_positions:
+                sym = p.instrument.symbol.upper()
+                if self._is_chandelier_stopped(sym, market, data_provider):
+                    fast_exit_syms.add(sym)
+
         if sh_busdays is not None:
-            due_rebal = regime_flipped or (sh_busdays >= sh_cfg.rebalance_frequency)
+            due_rebal = regime_flipped or bool(fast_exit_syms) or (sh_busdays >= sh_cfg.rebalance_frequency)
         else:
             due_rebal = (
                 self._sh_last_rebalance_day == 0
                 or regime_flipped
+                or bool(fast_exit_syms)
                 or (self._trading_day_count - self._sh_last_rebalance_day) >= sh_cfg.rebalance_frequency
             )
         if not due_rebal:
@@ -367,7 +384,7 @@ class LeapsMacroSmartRiskStrategy(LeapsSmartRiskStrategy):
         else:
             deployable_idle = max_safe_liquid * sh_cfg.max_idle_allocation
         target_weights, sh_candidates = self._evaluate_safe_haven_candidates(
-            market, data_provider, sh_universe
+            market, data_provider, sh_universe, exclude_symbols=fast_exit_syms or None
         )
 
         # 生成避险 ETF 卖出（减仓/清仓）与买入信号（严格遵守 min_trade_pct 死区降频）
@@ -499,7 +516,11 @@ class LeapsMacroSmartRiskStrategy(LeapsSmartRiskStrategy):
         return weights
 
     def _evaluate_safe_haven_candidates(
-        self, market: MarketSnapshot, data_provider: Any, universe: list[str]
+        self,
+        market: MarketSnapshot,
+        data_provider: Any,
+        universe: list[str],
+        exclude_symbols: set[str] | None = None,
     ) -> tuple[dict[str, float], list[dict[str, Any]]]:
         """评估全天候稳健层候选池，返回 (目标权重字典, 逐标的评分明细列表)。
 
@@ -583,11 +604,27 @@ class LeapsMacroSmartRiskStrategy(LeapsSmartRiskStrategy):
             return raw, candidates
 
         # mode == "cross_asset"（方向 1：绝对趋势 + 相对动量 Top-K + 波动率倒数定权）
-        need = max(cfg.trend_sma_period, cfg.momentum_lookback + 1, cfg.vol_lookback + 1)
+        if cfg.momentum_lookbacks:
+            mom_lbs = [int(lb) for lb in cfg.momentum_lookbacks if int(lb) > 0]
+            if cfg.momentum_weights and len(cfg.momentum_weights) == len(mom_lbs):
+                w_sum = sum(float(w) for w in cfg.momentum_weights) or 1.0
+                mom_ws = [float(w) / w_sum for w in cfg.momentum_weights]
+            else:
+                mom_ws = [1.0 / float(len(mom_lbs))] * len(mom_lbs)
+            max_mom_lb = max(mom_lbs)
+        else:
+            mom_lbs = [int(cfg.momentum_lookback)]
+            mom_ws = [1.0]
+            max_mom_lb = int(cfg.momentum_lookback)
+
+        need = max(cfg.trend_sma_period, max_mom_lb + 1, cfg.vol_lookback + 1)
         start = market.date - timedelta(days=need * 2 + 30)
         qualified: list[tuple[str, float, float]] = []
         cand_by_sym = {}
         for sym in universe:
+            if exclude_symbols and sym.upper() in exclude_symbols:
+                candidates.append({"symbol": sym, "status": "chandelier_stopped"})
+                continue
             try:
                 bars = data_provider.get_history_kline(sym, KlineType.DAY, start, market.date)
             except Exception:
@@ -601,8 +638,12 @@ class LeapsMacroSmartRiskStrategy(LeapsSmartRiskStrategy):
             now_px = closes[-1]
             sma = sum(closes[-cfg.trend_sma_period :]) / float(cfg.trend_sma_period)
             above_sma = now_px > sma
-            past_px = closes[-1 - cfg.momentum_lookback]
-            mom_ret = (now_px / past_px - 1.0) if past_px > 0 else None
+            mom_terms: list[float] = []
+            for lb, w_lb in zip(mom_lbs, mom_ws):
+                past_px = closes[-1 - lb]
+                if past_px > 0:
+                    mom_terms.append(w_lb * (now_px / past_px - 1.0))
+            mom_ret = sum(mom_terms) if len(mom_terms) == len(mom_lbs) else None
             entry = {
                 "symbol": sym,
                 "close": round(now_px, 2),
@@ -648,6 +689,44 @@ class LeapsMacroSmartRiskStrategy(LeapsSmartRiskStrategy):
                 cand_by_sym[sym]["status"] = "selected"
                 cand_by_sym[sym]["weight"] = round(w, 4)
         return weights, candidates
+
+    def _is_chandelier_stopped(
+        self, symbol: str, market: MarketSnapshot, data_provider: Any
+    ) -> bool:
+        """无状态波动率自适应吊灯止损：收盘价 < 近 N 日最高收盘价 - mult × ATR(P) 时返回 True。"""
+        cfg = self._safe_haven
+        mult = cfg.chandelier_atr_mult
+        if mult is None or mult <= 0:
+            return False
+        high_lb = max(5, int(cfg.chandelier_high_lookback))
+        atr_p = max(5, int(cfg.chandelier_atr_period))
+        need = max(high_lb, atr_p + 1)
+        start = market.date - timedelta(days=need * 2 + 30)
+        try:
+            bars = data_provider.get_history_kline(symbol, KlineType.DAY, start, market.date)
+        except Exception:
+            return False
+        valid = [b for b in (bars or []) if getattr(b, "close", None) and float(b.close) > 0]
+        if len(valid) < need:
+            return False
+
+        closes = [float(b.close) for b in valid]
+        trs: list[float] = []
+        for i in range(len(valid) - atr_p, len(valid)):
+            b = valid[i]
+            c = float(b.close)
+            prev_c = float(valid[i - 1].close)
+            h = float(b.high) if (getattr(b, "high", None) and float(b.high) > 0) else c
+            lo = float(b.low) if (getattr(b, "low", None) and float(b.low) > 0) else c
+            trs.append(max(h - lo, abs(h - prev_c), abs(lo - prev_c)))
+        if len(trs) < atr_p:
+            return False
+        atr = sum(trs) / float(len(trs))
+        if atr <= 0:
+            return False
+        rolling_high = max(closes[-high_lb:])
+        stop_level = rolling_high - float(mult) * atr
+        return closes[-1] < stop_level
 
     def _busdays_since_last_rebalance(self, current_date: Any) -> int | None:
         if self._last_rebalance_date is None:
