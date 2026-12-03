@@ -214,6 +214,8 @@ def _perturb_strategy_kwargs(kwargs: dict[str, Any], factor: float) -> dict[str,
     if isinstance(sh, dict) and sh.get("enabled"):
         if "dedicated_budget_pct" in sh and sh["dedicated_budget_pct"] is not None:
             sh["dedicated_budget_pct"] = round(min(0.60, max(0.10, float(sh["dedicated_budget_pct"]) * factor)), 4)
+        if "bear_budget_pct" in sh and sh["bear_budget_pct"] is not None:
+            sh["bear_budget_pct"] = round(min(0.80, max(0.25, float(sh["bear_budget_pct"]) * factor)), 4)
         if "max_idle_allocation" in sh and sh["max_idle_allocation"] is not None:
             sh["max_idle_allocation"] = round(min(0.90, max(0.15, float(sh["max_idle_allocation"]) * factor)), 4)
         if "target_vol" in sh and sh["target_vol"] is not None:

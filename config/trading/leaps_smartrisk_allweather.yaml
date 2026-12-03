@@ -1,10 +1,10 @@
-# leaps_smartrisk_allweather — RSI Round 09 优胜策略 (r09_aw_multi_mom_63_126_252) 实盘/Paper 风控覆盖
+# leaps_smartrisk_allweather — RSI Round 10 优胜策略 (r10_aw_bear_expand_60 / R10-C) 实盘/Paper 风控覆盖
 #
-# 继承 base_option_strategy.yaml，在 leaps_smartrisk_real_rate 基础上支持 25% 独立预算全天候非股 ETF 多周期动量稳健层。
+# 继承 base_option_strategy.yaml，在 leaps_smartrisk_real_rate 基础上支持 25%→60% 熊市动态扩容全天候稳健层。
 #
 # 策略特征:
 # - 进攻层：QQQ LEAPS Call（3-Tier SmartRisk + P0 快减仓免冷却 + FRED DFII10 实际利率刹车，上限 3.0x）
-# - 稳健层：25% NLV 独立预算全天候 3 资产 Top-1（GLD 黄金 / XLE 能源 / UUP 美元，等权[63/126/252]动量 + SMA200，月度 + 8%死区）
+# - 稳健层：常态 25% / QQQ空仓熊市月度扩容至 60% NLV，全天候 3 资产 Top-1（GLD / XLE / UUP，等权[63/126/252] + SMA200，21日冷却 + 8%死区）
 # - 现金锚：SHV 短期美债 + >= 8% 现金缓冲
 # - 无 naked short，无保证金爆仓风险；实盘在线数据：IBKR (+Yahoo VIX3M 兜底) + FRED API (DFII10)
 
@@ -13,13 +13,13 @@ risk_limits:
   max_margin_utilization: 0.90
   min_available_margin: 0
 
-  # Order-Level: 允许单笔 LEAPS 建仓或稳健层切换订单达到 50% NLV
-  max_order_value_pct: 0.50
+  # Order-Level: 允许熊市扩容 60% 单笔 1x 现货 ETF 建仓/清仓（留 5% 价格漂移余量防误截断）
+  max_order_value_pct: 0.65
   max_projected_margin_utilization: 0.95
 
-  # Daily Limits: 允许同日同时执行 QQQ LEAPS 调仓 + 25% 稳健层切换（GLD <-> XLE <-> UUP）
-  daily_max_value_pct_per_underlying: 50.0
-  daily_max_total_value_pct: 80.0
+  # Daily Limits: 允许熊市 60% 现货 ETF 单日建仓及同日 60%→60% 换仓（如 GLD 60% 切 XLE 60% = 120% 双向成交）
+  daily_max_value_pct_per_underlying: 65.0
+  daily_max_total_value_pct: 130.0
 
   # Kelly
   kelly_fraction: 0.50

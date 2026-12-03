@@ -655,6 +655,9 @@ def test_leaps_smartrisk_allweather_live_registration_symbols_and_risk_config():
     assert sh.mode == "cross_asset"
     assert sh.resolved_universe() == ["GLD", "XLE", "UUP"]
     assert sh.dedicated_budget_pct == 0.25
+    assert sh.bear_budget_pct == 0.60
+    assert sh.bear_budget_qqq_threshold == 0.0
+    assert sh.bear_trigger_rebalance is False
     assert sh.momentum_lookbacks == [63, 126, 252]
     assert sh.momentum_weights is None
     assert sh.top_k == 1
@@ -662,8 +665,9 @@ def test_leaps_smartrisk_allweather_live_registration_symbols_and_risk_config():
     assert sh.min_trade_pct == 0.08
 
     rc = RiskConfig.load("leaps_smartrisk_allweather")
-    assert rc.max_order_value_pct == 0.50
-    assert rc.daily_max_total_value_pct == 80.0
+    assert rc.max_order_value_pct == 0.65
+    assert rc.daily_max_value_pct_per_underlying == 65.0
+    assert rc.daily_max_total_value_pct == 130.0
 
     # LiveStrategyExecutor 传 ["-S QQQ"] 时应自动追加 SHV + GLD/XLE/UUP
     exec_obj = LiveStrategyExecutor(
@@ -690,7 +694,8 @@ def test_leaps_smartrisk_allweather_live_registration_symbols_and_risk_config():
             "decision_summary": "维持持仓；稳健层(25%): 目标 GLD:100%",
             "safe_haven_sweep": {
                 "mode": "cross_asset",
-                "budget_pct": 0.25,
+                "budget_pct": 0.60,
+                "bear_expanded": True,
                 "weights": {"GLD": 1.0},
                 "rebalance_due": True,
                 "candidates": [
@@ -704,6 +709,7 @@ def test_leaps_smartrisk_allweather_live_registration_symbols_and_risk_config():
     card = StrategyFormatter().format_strategy_result(res, "leaps_smartrisk_allweather", ["QQQ"], "paper", dry_run=True)
     card_text = "\n".join(str(el) for el in card["elements"])
     assert "全天候稳健层" in card_text
+    assert "60%(熊市扩容)" in card_text
     assert "GLD:100%" in card_text
     assert "候选评分" in card_text
     assert "GLD $434.2>SMA(+28.4%✓)" in card_text
@@ -883,7 +889,9 @@ def test_safe_haven_ibkr_2y_lookback_candidates_and_decision_summary():
     assert len(sh_buys) == 1
     assert sh_buys[0].instrument.lot_size == 1
     assert len(shv_sells) == 1
-    assert abs(strat2._last_signal_detail["safe_haven_sweep"]["deployable_idle_pct"] - 0.25) < 0.01
+    # QQQ target_pct == 0.0 -> 熊市扩容至 60% NLV
+    assert abs(strat2._last_signal_detail["safe_haven_sweep"]["deployable_idle_pct"] - 0.60) < 0.01
+    assert strat2._last_signal_detail["safe_haven_sweep"]["bear_expanded"] is True
 
 
 def test_round09_multi_horizon_momentum_and_stateless_chandelier_exit():
@@ -985,10 +993,62 @@ def test_round09_multi_horizon_momentum_and_stateless_chandelier_exit():
     assert len(gld_exits) == 1 and gld_exits[0].target_quantity == -1500
     assert len(xle_entries) == 1 and xle_entries[0].instrument.lot_size == 1
 
-    # 3) Gate 3 ±15% 高原扰动同时覆盖 momentum_lookbacks 与 chandelier_atr_mult
+    # 3) Gate 3 ±15% 高原扰动同时覆盖 momentum_lookbacks、chandelier_atr_mult 与 bear_budget_pct
     p_tight = _perturb_strategy_kwargs(
-        {"safe_haven_sweep": {"enabled": True, "momentum_lookbacks": [63, 126, 252], "chandelier_atr_mult": 3.0}},
+        {
+            "safe_haven_sweep": {
+                "enabled": True,
+                "momentum_lookbacks": [63, 126, 252],
+                "chandelier_atr_mult": 3.0,
+                "bear_budget_pct": 0.50,
+            }
+        },
         0.85,
     )["safe_haven_sweep"]
     assert p_tight["momentum_lookbacks"] == [54, 107, 214]
     assert p_tight["chandelier_atr_mult"] == 2.55
+    assert p_tight["bear_budget_pct"] == 0.425
+
+    # 4) Round 10 熊市预算动态扩容：QQQ target=0 时预算从 25% 扩至 50%，QQQ target=2.0 时保持 25%
+    strat_bear = StrategyRegistry.create(
+        "leaps_smartrisk_real_rate",
+        safe_haven_sweep={
+            "enabled": True,
+            "mode": "cross_asset",
+            "universe": ["GLD", "XLE", "UUP"],
+            "dedicated_budget_pct": 0.25,
+            "bear_budget_pct": 0.50,
+            "bear_budget_qqq_threshold": 0.0,
+            "momentum_lookbacks": [63, 126, 252],
+            "trend_sma_period": 200,
+            "top_k": 1,
+            "rebalance_frequency": 21,
+            "min_trade_pct": 0.08,
+        },
+    )
+    strat_bear._live_context_mode = True
+    strat_bear.compute_exit_signals = MagicMock(return_value=[])
+    strat_bear.compute_entry_signals = MagicMock(return_value=[])
+    shv_pos = PositionView(
+        position_id="p_shv_bear",
+        instrument=Instrument(type=InstrumentType.STOCK, underlying="SHV", lot_size=1),
+        quantity=8000,
+        entry_price=110.0,
+        entry_date=date(2026, 1, 2),
+        current_price=110.0,
+        underlying_price=110.0,
+        unrealized_pnl=0.0,
+    )
+    port_cash_rich = PortfolioState(date=dt, nlv=1_000_000.0, cash=120_000.0, margin_used=0.0, positions=[shv_pos])
+
+    # Case A: QQQ 牛市 (target=2.0) -> 仅分配 25% 预算
+    strat_bear._last_signal_detail = {"target_pct": 2.0, "momentum_score": 6}
+    strat_bear.generate_signals(market, port_cash_rich, dp)
+    assert abs(strat_bear._last_signal_detail["safe_haven_sweep"]["deployable_idle_pct"] - 0.25) < 0.01
+
+    # Case B: QQQ 熊市空仓 (target=0.0) 且到月度调仓日 -> 自动扩容至 50% 预算
+    strat_bear._sh_last_rebalance_day = 0
+    strat_bear._sh_last_rebalance_date = None
+    strat_bear._last_signal_detail = {"target_pct": 0.0, "momentum_score": 0}
+    strat_bear.generate_signals(market, port_cash_rich, dp)
+    assert abs(strat_bear._last_signal_detail["safe_haven_sweep"]["deployable_idle_pct"] - 0.50) < 0.01

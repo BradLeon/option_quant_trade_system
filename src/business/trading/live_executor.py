@@ -614,7 +614,8 @@ class LiveStrategyExecutor:
         if not isinstance(sh, dict) or not sh:
             return ""
         bp = sh.get("budget_pct")
-        bp_str = f"({float(bp):.0%})" if bp is not None else ""
+        bear_tag = "·熊市扩容" if sh.get("bear_expanded") else ""
+        bp_str = f"({float(bp):.0%}{bear_tag})" if bp is not None else ""
 
         if sh.get("funded_core_leaps"):
             return f"稳健层{bp_str}: 减仓为 QQQ LEAPS 腾出资金"

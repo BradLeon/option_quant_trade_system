@@ -101,6 +101,10 @@ class SafeHavenSweepConfig:
     chandelier_atr_mult: float | None = None            # 无状态波动率自适应吊灯止损倍数（如 3.0 = 63日高点回撤 >= 3×ATR20 立即免冷却快出）
     chandelier_high_lookback: int = 63                  # 吊灯止损滚动高点窗口（默认 63 交易日 ≈ 1 季度，完全无状态）
     chandelier_atr_period: int = 20                     # 吊灯止损 ATR 周期（默认 20 交易日）
+    # Round 10 熊市预算动态扩容（默认关闭，保持 leaps_smartrisk_allweather 100% 等价）
+    bear_budget_pct: float | None = None                # 当 QQQ target_pct <= bear_budget_qqq_threshold 时，稳健层预算自动扩容至此比例（如 0.50/0.60）
+    bear_budget_qqq_threshold: float = 0.0              # 触发熊市扩容的 QQQ 目标杠杆阈值（默认 0.0 = QQQ 完全空仓时扩容）
+    bear_trigger_rebalance: bool = False                # True=切入熊市扩容日免等待21日冷却立即触发一次调仓；False=仅在正常月度调仓日生效
 
     def resolved_universe(self) -> list[str]:
         if self.universe:
@@ -140,6 +144,7 @@ class LeapsMacroSmartRiskStrategy(LeapsSmartRiskStrategy):
         self._sh_last_rebalance_day: int = 0
         self._sh_last_rebalance_date: Any = None
         self._sh_was_defensive: bool = False
+        self._sh_was_bear_budget: bool = False
         self._live_context_mode: bool = False
         self._modulators: list[ExposureModulator] = [
             LiquidityModulator(macro_cfg.liquidity),
@@ -300,6 +305,23 @@ class LeapsMacroSmartRiskStrategy(LeapsSmartRiskStrategy):
         regime_flipped = sh_cfg.only_when_qqq_defensive and (is_defensive != self._sh_was_defensive)
         self._sh_was_defensive = is_defensive
 
+        is_bear_budget = (
+            sh_cfg.bear_budget_pct is not None
+            and sh_cfg.bear_budget_pct > 0
+            and qqq_target <= sh_cfg.bear_budget_qqq_threshold
+        )
+        bear_budget_flipped = (
+            sh_cfg.bear_trigger_rebalance
+            and is_bear_budget
+            and (not self._sh_was_bear_budget)
+        )
+        self._sh_was_bear_budget = is_bear_budget
+        effective_budget_pct = (
+            float(sh_cfg.bear_budget_pct)
+            if is_bear_budget and sh_cfg.bear_budget_pct is not None
+            else sh_cfg.dedicated_budget_pct
+        )
+
         if need_liquidate_all:
             for p in sh_positions:
                 sh_exits.append(
@@ -340,11 +362,17 @@ class LeapsMacroSmartRiskStrategy(LeapsSmartRiskStrategy):
                     fast_exit_syms.add(sym)
 
         if sh_busdays is not None:
-            due_rebal = regime_flipped or bool(fast_exit_syms) or (sh_busdays >= sh_cfg.rebalance_frequency)
+            due_rebal = (
+                regime_flipped
+                or bear_budget_flipped
+                or bool(fast_exit_syms)
+                or (sh_busdays >= sh_cfg.rebalance_frequency)
+            )
         else:
             due_rebal = (
                 self._sh_last_rebalance_day == 0
                 or regime_flipped
+                or bear_budget_flipped
                 or bool(fast_exit_syms)
                 or (self._trading_day_count - self._sh_last_rebalance_day) >= sh_cfg.rebalance_frequency
             )
@@ -357,7 +385,8 @@ class LeapsMacroSmartRiskStrategy(LeapsSmartRiskStrategy):
                 self._last_signal_detail["safe_haven_sweep"] = {
                     "mode": sh_cfg.mode,
                     "universe": sh_universe,
-                    "budget_pct": sh_cfg.dedicated_budget_pct or sh_cfg.max_idle_allocation,
+                    "budget_pct": effective_budget_pct or sh_cfg.max_idle_allocation,
+                    "bear_expanded": is_bear_budget,
                     "held": held_map,
                     "target_preview": {k: round(v, 4) for k, v in obs_weights.items()},
                     "candidates": obs_candidates,
@@ -376,11 +405,11 @@ class LeapsMacroSmartRiskStrategy(LeapsSmartRiskStrategy):
                 )
             return core_exits + shv_exits + extra_shv_exits + core_entries + shv_entries
 
-        # 3) 计算稳健层预算池（独立预算模式按固定 NLV 比例分配，避免随 QQQ 波动天天微调；仍保留 >= 8% 现金缓冲）
+        # 3) 计算稳健层预算池（独立预算模式按固定 NLV 比例分配，熊市空仓期可选动态扩容；仍保留 >= 8% 现金缓冲）
         total_liquid = portfolio.cash + shv_mv + sh_mv - leaps_cash_needed
         max_safe_liquid = max(0.0, total_liquid - 0.08 * nlv)
-        if sh_cfg.dedicated_budget_pct is not None and sh_cfg.dedicated_budget_pct > 0:
-            deployable_idle = min(max_safe_liquid, nlv * float(sh_cfg.dedicated_budget_pct))
+        if effective_budget_pct is not None and effective_budget_pct > 0:
+            deployable_idle = min(max_safe_liquid, nlv * float(effective_budget_pct))
         else:
             deployable_idle = max_safe_liquid * sh_cfg.max_idle_allocation
         target_weights, sh_candidates = self._evaluate_safe_haven_candidates(
@@ -484,7 +513,8 @@ class LeapsMacroSmartRiskStrategy(LeapsSmartRiskStrategy):
             self._last_signal_detail["safe_haven_sweep"] = {
                 "mode": sh_cfg.mode,
                 "universe": sh_universe,
-                "budget_pct": sh_cfg.dedicated_budget_pct or sh_cfg.max_idle_allocation,
+                "budget_pct": effective_budget_pct or sh_cfg.max_idle_allocation,
+                "bear_expanded": is_bear_budget,
                 "deployable_idle_pct": round(deployable_idle / nlv, 4),
                 "held": held_map,
                 "weights": {k: round(v, 4) for k, v in target_weights.items()},

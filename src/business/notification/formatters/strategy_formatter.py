@@ -282,7 +282,8 @@ class StrategyFormatter:
             sh_parts: list[str] = []
             bp = sh.get("budget_pct")
             if bp is not None:
-                sh_parts.append(f"预算 {float(bp):.0%}")
+                bear_tag = "(熊市扩容)" if sh.get("bear_expanded") else ""
+                sh_parts.append(f"预算 {float(bp):.0%}{bear_tag}")
             weights = sh.get("weights") or {}
             held = sh.get("held") or {}
             if sh.get("funded_core_leaps"):
