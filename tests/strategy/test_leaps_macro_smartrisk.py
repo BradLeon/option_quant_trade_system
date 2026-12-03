@@ -655,7 +655,7 @@ def test_leaps_smartrisk_allweather_live_registration_symbols_and_risk_config():
     assert sh.mode == "cross_asset"
     assert sh.resolved_universe() == ["GLD", "XLE", "UUP"]
     assert sh.dedicated_budget_pct == 0.25
-    assert sh.bear_budget_pct == 0.60
+    assert sh.bear_budget_pct == 0.40
     assert sh.bear_budget_qqq_threshold == 0.0
     assert sh.bear_trigger_rebalance is False
     assert sh.momentum_lookbacks == [63, 126, 252]
@@ -665,9 +665,9 @@ def test_leaps_smartrisk_allweather_live_registration_symbols_and_risk_config():
     assert sh.min_trade_pct == 0.08
 
     rc = RiskConfig.load("leaps_smartrisk_allweather")
-    assert rc.max_order_value_pct == 0.65
-    assert rc.daily_max_value_pct_per_underlying == 65.0
-    assert rc.daily_max_total_value_pct == 130.0
+    assert rc.max_order_value_pct == 0.50
+    assert rc.daily_max_value_pct_per_underlying == 50.0
+    assert rc.daily_max_total_value_pct == 90.0
 
     # LiveStrategyExecutor 传 ["-S QQQ"] 时应自动追加 SHV + GLD/XLE/UUP
     exec_obj = LiveStrategyExecutor(
@@ -889,8 +889,8 @@ def test_safe_haven_ibkr_2y_lookback_candidates_and_decision_summary():
     assert len(sh_buys) == 1
     assert sh_buys[0].instrument.lot_size == 1
     assert len(shv_sells) == 1
-    # QQQ target_pct == 0.0 -> 熊市扩容至 60% NLV
-    assert abs(strat2._last_signal_detail["safe_haven_sweep"]["deployable_idle_pct"] - 0.60) < 0.01
+    # QQQ target_pct == 0.0 -> 熊市温和扩容至 40% NLV
+    assert abs(strat2._last_signal_detail["safe_haven_sweep"]["deployable_idle_pct"] - 0.40) < 0.01
     assert strat2._last_signal_detail["safe_haven_sweep"]["bear_expanded"] is True
 
 

@@ -466,7 +466,7 @@ def _create_leaps_smartrisk_real_rate(**kwargs) -> StrategyProtocol:
 
 
 def _create_leaps_smartrisk_allweather(**kwargs) -> StrategyProtocol:
-    """RSI Round 10 优胜策略 (r10_aw_bear_expand_60): QQQ LEAPS 实际利率版 + 25%/60% 熊市扩容全天候 3 资产多周期 Top-1。"""
+    """RSI Round 10 稳健定型版 (r10_aw_bear_expand_40): QQQ LEAPS 实际利率版 + 25%/40% 熊市温和扩容全天候 3 资产多周期 Top-1。"""
     from src.strategy.signals.macro_valuation import (
         BondPricingModulatorConfig,
         ERPModulatorConfig,
