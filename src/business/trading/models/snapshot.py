@@ -40,6 +40,9 @@ class LiveDailySnapshot:
     vix: float | None = None
     risk_free_rate: float | None = None
 
+    # Strategy decision context (all conditions & order/no-order rationale)
+    strategy_context: dict[str, Any] = field(default_factory=dict)
+
     # Timestamp
     recorded_at: str = ""
 
@@ -61,6 +64,7 @@ class LiveDailySnapshot:
             "positions": self.positions,
             "vix": self.vix,
             "risk_free_rate": self.risk_free_rate,
+            "strategy_context": self.strategy_context,
             "recorded_at": self.recorded_at,
         }
 
@@ -83,6 +87,7 @@ class LiveDailySnapshot:
             positions=data.get("positions", []),
             vix=data.get("vix"),
             risk_free_rate=data.get("risk_free_rate"),
+            strategy_context=data.get("strategy_context", {}),
             recorded_at=data.get("recorded_at", ""),
         )
 
@@ -159,5 +164,6 @@ class LiveDailySnapshot:
             positions=positions_dicts,
             vix=market.vix if market else None,
             risk_free_rate=market.risk_free_rate if market else None,
+            strategy_context=dict(getattr(result, "strategy_context", None) or {}),
             recorded_at=datetime.now().isoformat(),
         )

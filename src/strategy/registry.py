@@ -265,9 +265,96 @@ def _create_leaps_smartrisk(**kwargs) -> StrategyProtocol:
     return LeapsSmartRiskStrategy(config)
 
 
-def _create_leaps_macro_smartrisk(**kwargs) -> StrategyProtocol:
-    """LEAPS + Macro SmartRisk: 3-tier SmartRisk + pluggable Tier 4 liquidity/valuation/ERP."""
+_MACRO_SMARTRISK_FIELD_ALIASES: dict[str, dict[str, str]] = {
+    "execution_guard": {
+        "bypass_cooldown_on_derisk": "fast_derisk_bypass_cooldown",
+        "bypass_derisk_cooldown": "fast_derisk_bypass_cooldown",
+        "derisk_bypass_cooldown": "fast_derisk_bypass_cooldown",
+        "add_rebalance_threshold": "rebalance_up_threshold",
+        "up_rebalance_threshold": "rebalance_up_threshold",
+        "derisk_rebalance_threshold": "rebalance_down_threshold",
+        "down_rebalance_threshold": "rebalance_down_threshold",
+    },
+}
+
+
+def get_macro_smartrisk_block_fields() -> dict[str, list[str]]:
+    """返回 leaps_macro_smartrisk 各可插拔配置块的精确字段名（供 LLM 提示词与清洗器共享）。"""
+    from dataclasses import fields
+
     from src.strategy.signals.macro_valuation import (
+        BondPricingModulatorConfig,
+        ERPModulatorConfig,
+        LiquidityModulatorConfig,
+        ValuationModulatorConfig,
+    )
+    from src.strategy.versions.leaps_macro_smartrisk import (
+        ExecutionGuardConfig,
+        SafeHavenSweepConfig,
+    )
+
+    return {
+        "liquidity": [f.name for f in fields(LiquidityModulatorConfig)],
+        "valuation": [f.name for f in fields(ValuationModulatorConfig)],
+        "erp": [f.name for f in fields(ERPModulatorConfig)],
+        "forward_bond": [f.name for f in fields(BondPricingModulatorConfig)],
+        "execution_guard": [f.name for f in fields(ExecutionGuardConfig)],
+        "safe_haven_sweep": [f.name for f in fields(SafeHavenSweepConfig)],
+    }
+
+
+def normalize_macro_smartrisk_kwargs(raw_kwargs: dict[str, Any]) -> dict[str, Any]:
+    """将 LLM 生成的 strategy_kwargs 规范化为合法 dataclass 字段（映射常见别名并剔除未知键）。"""
+    from dataclasses import fields
+
+    from src.strategy.signals.macro_valuation import (
+        BondPricingModulatorConfig,
+        ERPModulatorConfig,
+        LiquidityModulatorConfig,
+        ValuationModulatorConfig,
+    )
+    from src.strategy.versions.leaps_macro_smartrisk import (
+        ExecutionGuardConfig,
+        SafeHavenSweepConfig,
+    )
+    from src.strategy.versions.leaps_smartrisk import BearLimiterConfig, PanicBreakerConfig
+
+    block_cls_map = {
+        "liquidity": LiquidityModulatorConfig,
+        "valuation": ValuationModulatorConfig,
+        "erp": ERPModulatorConfig,
+        "forward_bond": BondPricingModulatorConfig,
+        "execution_guard": ExecutionGuardConfig,
+        "safe_haven_sweep": SafeHavenSweepConfig,
+        "panic": PanicBreakerConfig,
+        "bear": BearLimiterConfig,
+    }
+    cleaned: dict[str, Any] = {}
+    for block_key, block_val in (raw_kwargs or {}).items():
+        if block_key in block_cls_map and isinstance(block_val, dict):
+            valid_names = {f.name for f in fields(block_cls_map[block_key])}
+            aliases = _MACRO_SMARTRISK_FIELD_ALIASES.get(block_key, {})
+            norm_block: dict[str, Any] = {}
+            for k, v in block_val.items():
+                canonical = aliases.get(k, k)
+                if canonical in valid_names:
+                    # 显式标准键优先于别名键
+                    if canonical not in norm_block or k == canonical:
+                        norm_block[canonical] = v
+                else:
+                    logger.warning(
+                        f"Ignoring unknown field '{k}' in {block_key} config (valid={sorted(valid_names)})"
+                    )
+            cleaned[block_key] = norm_block
+        else:
+            cleaned[block_key] = block_val
+    return cleaned
+
+
+def _create_leaps_macro_smartrisk(**kwargs) -> StrategyProtocol:
+    """LEAPS + Macro SmartRisk: 3-tier SmartRisk + pluggable Tier 4 liquidity/valuation/ERP/forward_bond."""
+    from src.strategy.signals.macro_valuation import (
+        BondPricingModulatorConfig,
         ERPModulatorConfig,
         LiquidityModulatorConfig,
         ValuationModulatorConfig,
@@ -276,18 +363,21 @@ def _create_leaps_macro_smartrisk(**kwargs) -> StrategyProtocol:
         ExecutionGuardConfig,
         LeapsMacroSmartRiskConfig,
         LeapsMacroSmartRiskStrategy,
+        SafeHavenSweepConfig,
     )
     from src.strategy.versions.leaps_smartrisk import (
         BearLimiterConfig,
         PanicBreakerConfig,
     )
 
-    cfg_kwargs = dict(kwargs)
+    cfg_kwargs = normalize_macro_smartrisk_kwargs(dict(kwargs))
     for key, cls in (
         ("liquidity", LiquidityModulatorConfig),
         ("valuation", ValuationModulatorConfig),
         ("erp", ERPModulatorConfig),
+        ("forward_bond", BondPricingModulatorConfig),
         ("execution_guard", ExecutionGuardConfig),
+        ("safe_haven_sweep", SafeHavenSweepConfig),
         ("panic", PanicBreakerConfig),
         ("bear", BearLimiterConfig),
     ):
@@ -297,6 +387,122 @@ def _create_leaps_macro_smartrisk(**kwargs) -> StrategyProtocol:
     cfg_kwargs.setdefault("name", "leaps_macro_smartrisk")
     config = LeapsMacroSmartRiskConfig(**cfg_kwargs)
     return LeapsMacroSmartRiskStrategy(config)
+
+
+def _create_leaps_smartrisk_fast_derisk(**kwargs) -> StrategyProtocol:
+    """RSI Round 02 优胜策略 (r02_p0_fast_derisk): 3-Tier SmartRisk + 不对称冷却期（减仓免冷却，加仓保留5日冷却）。"""
+    from src.strategy.signals.macro_valuation import (
+        BondPricingModulatorConfig,
+        ERPModulatorConfig,
+        LiquidityModulatorConfig,
+        ValuationModulatorConfig,
+    )
+    from src.strategy.versions.leaps_macro_smartrisk import ExecutionGuardConfig
+    from src.strategy.versions.leaps_smartrisk import (
+        BearLimiterConfig,
+        PanicBreakerConfig,
+    )
+    from src.strategy.versions.leaps_smartrisk_fast_derisk import (
+        LeapsSmartRiskFastDeriskConfig,
+        LeapsSmartRiskFastDeriskStrategy,
+    )
+
+    cfg_kwargs = dict(kwargs)
+    for key, cls in (
+        ("execution_guard", ExecutionGuardConfig),
+        ("liquidity", LiquidityModulatorConfig),
+        ("valuation", ValuationModulatorConfig),
+        ("erp", ERPModulatorConfig),
+        ("forward_bond", BondPricingModulatorConfig),
+        ("panic", PanicBreakerConfig),
+        ("bear", BearLimiterConfig),
+    ):
+        if key in cfg_kwargs and isinstance(cfg_kwargs[key], dict):
+            cfg_kwargs[key] = cls(**cfg_kwargs[key])
+
+    cfg_kwargs.setdefault("name", "leaps_smartrisk_fast_derisk")
+    config = LeapsSmartRiskFastDeriskConfig(**cfg_kwargs)
+    return LeapsSmartRiskFastDeriskStrategy(config)
+
+
+def _create_leaps_smartrisk_real_rate(**kwargs) -> StrategyProtocol:
+    """RSI Round 03 优胜策略 (r03_real_rate_dfii10_p0): 3-Tier SmartRisk + P0 快减仓 + 10Y 实际利率 (DFII10) 前瞻护栏。"""
+    from src.strategy.signals.macro_valuation import (
+        BondPricingModulatorConfig,
+        ERPModulatorConfig,
+        LiquidityModulatorConfig,
+        ValuationModulatorConfig,
+    )
+    from src.strategy.versions.leaps_macro_smartrisk import (
+        ExecutionGuardConfig,
+        SafeHavenSweepConfig,
+    )
+    from src.strategy.versions.leaps_smartrisk import (
+        BearLimiterConfig,
+        PanicBreakerConfig,
+    )
+    from src.strategy.versions.leaps_smartrisk_real_rate import (
+        LeapsSmartRiskRealRateConfig,
+        LeapsSmartRiskRealRateStrategy,
+    )
+
+    cfg_kwargs = normalize_macro_smartrisk_kwargs(dict(kwargs))
+    for key, cls in (
+        ("execution_guard", ExecutionGuardConfig),
+        ("forward_bond", BondPricingModulatorConfig),
+        ("safe_haven_sweep", SafeHavenSweepConfig),
+        ("liquidity", LiquidityModulatorConfig),
+        ("valuation", ValuationModulatorConfig),
+        ("erp", ERPModulatorConfig),
+        ("panic", PanicBreakerConfig),
+        ("bear", BearLimiterConfig),
+    ):
+        if key in cfg_kwargs and isinstance(cfg_kwargs[key], dict):
+            cfg_kwargs[key] = cls(**cfg_kwargs[key])
+
+    cfg_kwargs.setdefault("name", "leaps_smartrisk_real_rate")
+    config = LeapsSmartRiskRealRateConfig(**cfg_kwargs)
+    return LeapsSmartRiskRealRateStrategy(config)
+
+
+def _create_leaps_smartrisk_allweather(**kwargs) -> StrategyProtocol:
+    """RSI Round 10 稳健定型版 (r10_aw_bear_expand_40): QQQ LEAPS 实际利率版 + 25%/40% 熊市温和扩容全天候 3 资产多周期 Top-1。"""
+    from src.strategy.signals.macro_valuation import (
+        BondPricingModulatorConfig,
+        ERPModulatorConfig,
+        LiquidityModulatorConfig,
+        ValuationModulatorConfig,
+    )
+    from src.strategy.versions.leaps_macro_smartrisk import (
+        ExecutionGuardConfig,
+        SafeHavenSweepConfig,
+    )
+    from src.strategy.versions.leaps_smartrisk import (
+        BearLimiterConfig,
+        PanicBreakerConfig,
+    )
+    from src.strategy.versions.leaps_smartrisk_allweather import (
+        LeapsSmartRiskAllWeatherConfig,
+        LeapsSmartRiskAllWeatherStrategy,
+    )
+
+    cfg_kwargs = normalize_macro_smartrisk_kwargs(dict(kwargs))
+    for key, cls in (
+        ("execution_guard", ExecutionGuardConfig),
+        ("forward_bond", BondPricingModulatorConfig),
+        ("safe_haven_sweep", SafeHavenSweepConfig),
+        ("liquidity", LiquidityModulatorConfig),
+        ("valuation", ValuationModulatorConfig),
+        ("erp", ERPModulatorConfig),
+        ("panic", PanicBreakerConfig),
+        ("bear", BearLimiterConfig),
+    ):
+        if key in cfg_kwargs and isinstance(cfg_kwargs[key], dict):
+            cfg_kwargs[key] = cls(**cfg_kwargs[key])
+
+    cfg_kwargs.setdefault("name", "leaps_smartrisk_allweather")
+    config = LeapsSmartRiskAllWeatherConfig(**cfg_kwargs)
+    return LeapsSmartRiskAllWeatherStrategy(config)
 
 
 def _create_leaps_short_put_v3(**kwargs) -> StrategyProtocol:
@@ -373,6 +579,50 @@ def _create_bull_put_spread_conservative(**kwargs) -> StrategyProtocol:
     return BullPutSpreadStrategy(BullPutSpreadConfig(**overrides))
 
 
+def _create_cross_asset_dual_momentum(**kwargs) -> StrategyProtocol:
+    """方向 1 骨架：跨资产双动量配置（股 × 金 × 债 × 商品）。"""
+    from src.strategy.versions.cross_asset_dual_momentum import (
+        CrossAssetDualMomentumConfig,
+        CrossAssetDualMomentumStrategy,
+    )
+
+    config = CrossAssetDualMomentumConfig(**kwargs)
+    return CrossAssetDualMomentumStrategy(config)
+
+
+def _create_sector_rotation_momentum(**kwargs) -> StrategyProtocol:
+    """方向 2 骨架：高景气行业横截面动量轮动。"""
+    from src.strategy.versions.sector_rotation_momentum import (
+        SectorRotationConfig,
+        SectorRotationMomentumStrategy,
+    )
+
+    config = SectorRotationConfig(**kwargs)
+    return SectorRotationMomentumStrategy(config)
+
+
+def _create_vrp_income_engine(**kwargs) -> StrategyProtocol:
+    """方向 3 骨架：期权卖波 / PMCC 收租副引擎（VRP）。"""
+    from src.strategy.versions.vrp_income_engine import (
+        VRPIncomeConfig,
+        VRPIncomeEngineStrategy,
+    )
+
+    config = VRPIncomeConfig(**kwargs)
+    return VRPIncomeEngineStrategy(config)
+
+
+def _create_cta_tsmom_trend(**kwargs) -> StrategyProtocol:
+    """方向 4 骨架：CTA 跨市场时间序列动量（TSMOM）。"""
+    from src.strategy.versions.cta_tsmom_trend import (
+        CTATSMOMConfig,
+        CTATSMOMTrendStrategy,
+    )
+
+    config = CTATSMOMConfig(**kwargs)
+    return CTATSMOMTrendStrategy(config)
+
+
 def _create_short_put_with(**kwargs) -> StrategyProtocol:
     from src.strategy.versions.short_options import ShortPutStrategy, ShortPutConfig
     return ShortPutStrategy(ShortPutConfig(
@@ -447,6 +697,9 @@ _REGISTRY: dict[str, Any] = {
     # LEAPS SmartRisk (3-tier: panic + bear + vol target)
     "leaps_smartrisk": _create_leaps_smartrisk,
     "leaps_macro_smartrisk": _create_leaps_macro_smartrisk,
+    "leaps_smartrisk_fast_derisk": _create_leaps_smartrisk_fast_derisk,
+    "leaps_smartrisk_real_rate": _create_leaps_smartrisk_real_rate,
+    "leaps_smartrisk_allweather": _create_leaps_smartrisk_allweather,
 
     # LEAPS V3 (LEAPS + short put overlay)
     "leaps_short_put_v3": _create_leaps_short_put_v3,
@@ -469,6 +722,12 @@ _REGISTRY: dict[str, Any] = {
     "aw": _create_all_weather,
     "all_weather_equal": lambda **kw: _create_all_weather(use_inverse_vol=False, **kw),
     "all_weather_no_trend": lambda **kw: _create_all_weather(use_trend_filter=False, **kw),
+
+    # Multi-Engine Orthogonal Strategy Skeletons (Engine 2 ~ Engine 5)
+    "cross_asset_dual_momentum": _create_cross_asset_dual_momentum,
+    "sector_rotation_momentum": _create_sector_rotation_momentum,
+    "vrp_income_engine": _create_vrp_income_engine,
+    "cta_tsmom_trend": _create_cta_tsmom_trend,
 
     # Short put (native V2)
     "short_put_with_assignment": _create_short_put_with,

@@ -63,11 +63,15 @@ DEFAULT_MACRO_INDICATORS = [
     "SHV",       # Short Treasury ETF (cash proxy)
 ]
 
-# 默认 FRED 官方免费宏观流动性指标列表 (免 API Key, 日频 CSV)
+# 默认 FRED 官方宏观与债券市场前瞻定价指标列表 (日频)
 DEFAULT_FRED_INDICATORS = [
-    "DFF",       # Federal Funds Effective Rate (联邦有效基准利率, %)
-    "DFII10",    # 10-Year Treasury Inflation-Indexed Real Yield (10Y TIPS 实际利率, %)
-    "T10Y2Y",    # 10-Year minus 2-Year Treasury Spread (10Y-2Y 收益率利差, %)
+    "DFF",           # Federal Funds Effective Rate (联邦有效基准利率, %)
+    "DGS2",          # 2-Year Treasury Constant Maturity Rate (2Y 美债收益率 — 美联储政策前瞻影子, %)
+    "DFII10",        # 10-Year Treasury Inflation-Indexed Real Yield (10Y TIPS 实际利率, %)
+    "T10YIE",        # 10-Year Breakeven Inflation Rate (10Y 盈亏平衡通胀预期, %)
+    "T10Y2Y",        # 10-Year minus 2-Year Treasury Spread (10Y-2Y 收益率曲线利差, %)
+    "BAA10Y",        # Moody's Baa Corporate Bond Minus 10Y Treasury Spread (完整10年+日频信用利差, %)
+    "BAMLH0A0HYM2",  # ICE BofA US High Yield Index Option-Adjusted Spread (高收益债信用利差 OAS, 近3年, %)
 ]
 
 
@@ -224,20 +228,38 @@ class MacroDownloader:
         indicators: list[str] | None = None,
         start_date: date | None = None,
         end_date: date | None = None,
-        timeout: float = 20.0,
+        timeout: float = 25.0,
+        api_key: str | None = None,
     ) -> dict[str, int]:
-        """从圣路易斯联储 FRED 公开 CSV 接口下载宏观流动性指标并合并至 macro_daily.parquet。
+        """从圣路易斯联储 FRED 下载日频债券/宏观前瞻序列并增量合并至 macro_daily.parquet。
 
-        无需 API Key。典型指标:
-        - DFF: 联邦有效基准利率 (%)
-        - DFII10: 10 年期 TIPS 实际收益率 (%)
-        - T10Y2Y: 10Y-2Y 美债利差 (%)
+        若环境变量或 `.env` 配置了 `FRED_API_KEY`，优先走官方高速 JSON REST API
+        (`api.stlouisfed.org/fred/series/observations`)；否则自动回退公开 CSV 接口。
         """
         import csv
         import io
+        import json
+        import os
         import time
         import urllib.request
 
+        # 温和加载根目录 .env 中的 FRED_API_KEY / HTTP(S)_PROXY
+        env_path = Path.cwd() / ".env"
+        if env_path.exists():
+            try:
+                for raw_line in env_path.read_text(encoding="utf-8").splitlines():
+                    line = raw_line.strip()
+                    if not line or line.startswith("#") or "=" not in line:
+                        continue
+                    k, v = line.split("=", 1)
+                    k = k.strip()
+                    v = v.strip().strip('"').strip("'")
+                    if k and k not in os.environ:
+                        os.environ[k] = v
+            except Exception:
+                pass
+
+        resolved_key = (api_key or os.environ.get("FRED_API_KEY") or "").strip().strip("'").strip('"')
         series_list = indicators or list(DEFAULT_FRED_INDICATORS)
         results: dict[str, int] = {}
         all_records: list[MacroEOD] = []
@@ -247,57 +269,93 @@ class MacroDownloader:
                 "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
                 "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
             ),
+            "Accept": "application/json, text/csv, */*",
         }
+
+        openers = [
+            urllib.request.build_opener(),
+            urllib.request.build_opener(urllib.request.ProxyHandler({})),
+        ]
+        # 若本机常见代理端口未写入环境变量，作为兜底候选
+        if not os.environ.get("HTTPS_PROXY") and not os.environ.get("HTTP_PROXY"):
+            openers.append(
+                urllib.request.build_opener(
+                    urllib.request.ProxyHandler(
+                        {"http": "http://127.0.0.1:7897", "https": "http://127.0.0.1:7897"}
+                    )
+                )
+            )
 
         for i, series_id in enumerate(series_list):
             if i > 0:
-                time.sleep(min(self._rate_limit, 0.5))
+                time.sleep(min(self._rate_limit, 0.3))
 
-            url = f"https://fred.stlouisfed.org/graph/fredgraph.csv?id={series_id}"
-            if start_date is not None:
-                url += f"&cosd={start_date.isoformat()}"
-            if end_date is not None:
-                url += f"&coed={end_date.isoformat()}"
-            req = urllib.request.Request(url, headers=headers)
-            raw_text: str | None = None
+            parsed_points: list[tuple[date, float]] = []
             last_err: Exception | None = None
 
-            # 优先走默认环境（可能配置了代理），失败回退直连
-            for opener in (
-                urllib.request.build_opener(),
-                urllib.request.build_opener(urllib.request.ProxyHandler({})),
-            ):
-                try:
-                    with opener.open(req, timeout=timeout) as resp:
-                        raw_text = resp.read().decode("utf-8")
-                    break
-                except Exception as exc:
-                    last_err = exc
+            # 1) 优先官方 FRED JSON API（速度快、稳定性远高于 fredgraph.csv）
+            if resolved_key:
+                api_url = (
+                    f"https://api.stlouisfed.org/fred/series/observations"
+                    f"?series_id={series_id}&api_key={resolved_key}&file_type=json"
+                )
+                if start_date is not None:
+                    api_url += f"&observation_start={start_date.isoformat()}"
+                if end_date is not None:
+                    api_url += f"&observation_end={end_date.isoformat()}"
+                req = urllib.request.Request(api_url, headers=headers)
+                for opener in openers:
+                    try:
+                        with opener.open(req, timeout=timeout) as resp:
+                            payload = json.loads(resp.read().decode("utf-8"))
+                        for obs in payload.get("observations") or []:
+                            dt_str = str(obs.get("date") or "").strip()
+                            val_str = str(obs.get("value") or "").strip()
+                            if not dt_str or not val_str or val_str == ".":
+                                continue
+                            parsed_points.append((date.fromisoformat(dt_str), float(val_str)))
+                        break
+                    except Exception as exc:
+                        last_err = exc
 
-            if raw_text is None:
+            # 2) 回退公开 CSV 接口
+            if not parsed_points:
+                csv_url = f"https://fred.stlouisfed.org/graph/fredgraph.csv?id={series_id}"
+                if start_date is not None:
+                    csv_url += f"&cosd={start_date.isoformat()}"
+                if end_date is not None:
+                    csv_url += f"&coed={end_date.isoformat()}"
+                req_csv = urllib.request.Request(csv_url, headers=headers)
+                raw_text: str | None = None
+                for opener in openers:
+                    try:
+                        with opener.open(req_csv, timeout=timeout) as resp:
+                            raw_text = resp.read().decode("utf-8")
+                        break
+                    except Exception as exc:
+                        last_err = exc
+                if raw_text is not None:
+                    reader = csv.reader(io.StringIO(raw_text))
+                    header = next(reader, None)
+                    if header and len(header) >= 2:
+                        for row in reader:
+                            if len(row) < 2:
+                                continue
+                            dt_str, val_str = row[0].strip(), row[1].strip()
+                            if not dt_str or not val_str or val_str == ".":
+                                continue
+                            try:
+                                parsed_points.append((date.fromisoformat(dt_str), float(val_str)))
+                            except ValueError:
+                                continue
+
+            if not parsed_points:
                 logger.error(f"Failed to download FRED {series_id}: {last_err}")
                 results[series_id] = 0
                 continue
 
-            reader = csv.reader(io.StringIO(raw_text))
-            header = next(reader, None)
-            if not header or len(header) < 2:
-                logger.warning(f"Unexpected FRED CSV format for {series_id}")
-                results[series_id] = 0
-                continue
-
             count = 0
-            for row in reader:
-                if len(row) < 2:
-                    continue
-                dt_str, val_str = row[0].strip(), row[1].strip()
-                if not dt_str or not val_str or val_str == ".":
-                    continue
-                try:
-                    dt = date.fromisoformat(dt_str)
-                    val = float(val_str)
-                except ValueError:
-                    continue
+            for dt, val in parsed_points:
                 if start_date and dt < start_date:
                     continue
                 if end_date and dt > end_date:

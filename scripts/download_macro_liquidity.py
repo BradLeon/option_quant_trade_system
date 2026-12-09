@@ -27,6 +27,7 @@ def main() -> None:
     parser.add_argument("--data-dir", default="data/backtest")
     parser.add_argument("--start-date", default="2014-01-01")
     parser.add_argument("--end-date", default=date.today().isoformat())
+    parser.add_argument("--fred-only", action="store_true", help="仅增量下载 FRED 债券/宏观前瞻指标")
     args = parser.parse_args()
 
     logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
@@ -36,9 +37,11 @@ def main() -> None:
 
     macro_dl = MacroDownloader(data_dir=args.data_dir, rate_limit=0.5)
 
-    print("1) Downloading FRED liquidity series:", DEFAULT_FRED_INDICATORS)
+    print("1) Downloading FRED liquidity & forward bond series:", DEFAULT_FRED_INDICATORS)
     fred_res = macro_dl.download_fred_indicators(DEFAULT_FRED_INDICATORS, start_dt, end_dt)
     print("   FRED counts:", fred_res)
+    if args.fred_only:
+        return
 
     print("2) Downloading Yahoo macro/liquidity series:", YAHOO_LIQUIDITY_MACRO)
     yf_macro_res = macro_dl.download_indicators(YAHOO_LIQUIDITY_MACRO, start_dt, end_dt)

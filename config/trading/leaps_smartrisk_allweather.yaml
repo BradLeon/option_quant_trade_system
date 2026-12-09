@@ -1,0 +1,25 @@
+# leaps_smartrisk_allweather — RSI Round 10 稳健定型版 (r10_aw_bear_expand_40 / R10-A) 实盘/Paper 风控覆盖
+#
+# 继承 base_option_strategy.yaml，在 leaps_smartrisk_real_rate 基础上支持 25%→40% 熊市温和扩容全天候稳健层。
+#
+# 策略特征:
+# - 进攻层：QQQ LEAPS Call（3-Tier SmartRisk + P0 快减仓免冷却 + FRED DFII10 实际利率刹车，上限 3.0x）
+# - 稳健层：常态 25% / QQQ空仓熊市月度温和扩容至 40% NLV，全天候 3 资产 Top-1（GLD / XLE / UUP，等权[63/126/252] + SMA200，21日冷却 + 8%死区）
+# - 现金锚：SHV 短期美债 + >= 8% 现金缓冲（熊市留存 >= 60% 现金/SHV 防通缩流动性通杀）
+# - 无 naked short，无保证金爆仓风险；实盘在线数据：IBKR (+Yahoo VIX3M 兜底) + FRED API (DFII10)
+
+risk_limits:
+  # Signal-Level: Long LEAPS + 1x 现货 ETF，无做空保证金风险
+  max_margin_utilization: 0.90
+  min_available_margin: 0
+
+  # Order-Level: 允许 40% 熊市扩容单笔建仓/清仓或 LEAPS 调仓达到 50% NLV
+  max_order_value_pct: 0.50
+  max_projected_margin_utilization: 0.95
+
+  # Daily Limits: 允许熊市 40% 单日建仓及同日 40%→40% 换仓（80% 双向成交 + 10% 余量）
+  daily_max_value_pct_per_underlying: 50.0
+  daily_max_total_value_pct: 90.0
+
+  # Kelly
+  kelly_fraction: 0.50

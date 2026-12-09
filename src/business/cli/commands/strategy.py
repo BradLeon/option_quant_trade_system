@@ -255,6 +255,9 @@ def run(
             f"订单: {result.orders_planned} → "
             f"成交: {len(result.orders)}"
         )
+        decision_summary = (getattr(result, "strategy_context", None) or {}).get("decision_summary")
+        if decision_summary:
+            click.echo(f"  [决策缘由] {decision_summary}")
         click.echo(f"{'─' * 60}")
 
         if result.errors:

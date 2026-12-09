@@ -170,3 +170,106 @@ def test_orchestrator_end_to_end_round_updates_memory_and_playbook(tmp_path: Pat
     assert "Round 01 反思总结" in playbook_text
     assert "r01_good_liq" in playbook_text
     assert "r01_bad_val" in playbook_text
+
+
+def test_resolve_default_brain_adapter_supports_gemini_api_key(tmp_path: Path, monkeypatch):
+    from src.rsi.generator import (
+        DEFAULT_GEMINI_MODEL,
+        DEFAULT_GEMINI_THINKING_LEVEL,
+        DiagnosticGuidedBrainAdapter,
+        GEMINI_INTERACTIONS_URL,
+        GeminiInteractionsBrainAdapter,
+        resolve_default_brain_adapter,
+    )
+
+    # 隔离项目根目录 .env，避免用户本机自定义 GEMINI_MODEL/KEY 影响单元测试
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("RSI_LLM_API_KEY", raising=False)
+    monkeypatch.delenv("RSI_LLM_BASE_URL", raising=False)
+    monkeypatch.delenv("RSI_LLM_MODEL", raising=False)
+    monkeypatch.delenv("GEMINI_THINKING_LEVEL", raising=False)
+    monkeypatch.setenv("RSI_BRAIN_MODE", "auto")
+
+    # 占位符不应触发联网，应安全回退离线启发式大脑
+    monkeypatch.setenv("GEMINI_API_KEY", "your-gemini-api-key")
+    assert isinstance(resolve_default_brain_adapter(), DiagnosticGuidedBrainAdapter)
+
+    # 真实 Key 自动切换到 Google 官方 Interactions API (/v1beta/interactions)
+    monkeypatch.setenv("GEMINI_API_KEY", "AIzaSyFakeTestKey123456")
+    monkeypatch.delenv("GEMINI_BASE_URL", raising=False)
+    monkeypatch.delenv("GEMINI_MODEL", raising=False)
+    adp = resolve_default_brain_adapter()
+    assert isinstance(adp, GeminiInteractionsBrainAdapter)
+    assert adp._endpoint == GEMINI_INTERACTIONS_URL
+    assert adp._model == DEFAULT_GEMINI_MODEL
+    assert adp._thinking_level == DEFAULT_GEMINI_THINKING_LEVEL
+
+    # 验证 SSE 流式解析严格过滤 thought/signature/心跳，只保留 delta.type == "text"
+    class _FakeSSEResp:
+        headers = {"Content-Type": "text/event-stream"}
+
+        def __iter__(self):
+            return iter([
+                b": keep-alive\n",
+                b"event: step.start\n",
+                b'data: {"index":0,"step":{"type":"thought"},"event_type":"step.start"}\n',
+                b"event: step.delta\n",
+                b'data: {"index":0,"delta":{"signature":"SECRET_THOUGHT"},"event_type":"step.delta"}\n',
+                b"event: step.delta\n",
+                b'data: {"index":1,"delta":{"type":"text","text":"{\\"candidates\\": "},"event_type":"step.delta"}\n',
+                b"event: step.delta\n",
+                b'data: {"index":1,"delta":{"type":"text","text":"[1, 2]}"},"event_type":"step.delta"}\n',
+                b"event: done\n",
+                b"data: [DONE]\n",
+            ])
+
+    parsed_text = GeminiInteractionsBrainAdapter._read_interactions_stream(_FakeSSEResp())
+    assert parsed_text == '{"candidates": [1, 2]}'
+
+    # RSI_BRAIN_MODE=heuristic 可随时强制切回离线模式
+    monkeypatch.setenv("RSI_BRAIN_MODE", "heuristic")
+    assert isinstance(resolve_default_brain_adapter(), DiagnosticGuidedBrainAdapter)
+
+
+def test_parse_candidates_and_registry_sanitize_llm_execution_guard_aliases(tmp_path: Path):
+    """回归测试：提示词白名单显式暴露精确字段名，且解析/实例化层自动映射常见 LLM 别名并过滤未知键。"""
+    from src.strategy.registry import StrategyRegistry
+
+    schema = HypothesisGenerator.allowed_grid_schema()
+    assert "fast_derisk_bypass_cooldown" in schema["block_fields"]["execution_guard"]
+    assert "rebalance_up_threshold" in schema["block_fields"]["execution_guard"]
+    assert "rebalance_down_threshold" in schema["block_fields"]["execution_guard"]
+
+    specs = HypothesisGenerator.parse_candidates(
+        [
+            {
+                "candidate_id": "r04_alias_test",
+                "title": "别名清洗测试",
+                "hypothesis": "验证 execution_guard 别名字段不会导致回测崩溃",
+                "expected_effect": "improve_sharpe",
+                "strategy_kwargs": {
+                    "execution_guard": {
+                        "enabled": True,
+                        "bypass_cooldown_on_derisk": True,
+                        "add_rebalance_threshold": 0.35,
+                        "derisk_rebalance_threshold": 0.25,
+                        "add_cooldown_days": 10,
+                        "unknown_hallucinated_flag": 999,
+                    }
+                },
+            }
+        ],
+        round_num=4,
+    )
+    eg = specs[0].strategy_kwargs["execution_guard"]
+    assert eg == {
+        "enabled": True,
+        "fast_derisk_bypass_cooldown": True,
+        "rebalance_up_threshold": 0.35,
+        "rebalance_down_threshold": 0.25,
+        "add_cooldown_days": 10,
+    }
+    strat = StrategyRegistry.create("leaps_macro_smartrisk", **specs[0].strategy_kwargs)
+    assert strat._execution_guard.fast_derisk_bypass_cooldown is True
+    assert strat._execution_guard.rebalance_up_threshold == 0.35
+    assert strat._execution_guard.add_cooldown_days == 10

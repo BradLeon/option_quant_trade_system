@@ -52,6 +52,7 @@ class LiveExecutionResult:
     market_snapshot: MarketSnapshot | None = None
     portfolio_state: PortfolioState | None = None
     trace: ExecutionLog = field(default_factory=ExecutionLog)
+    strategy_context: dict[str, Any] = field(default_factory=dict)
 
 
 class LiveStrategyExecutor:
@@ -83,6 +84,13 @@ class LiveStrategyExecutor:
             cs_cfg = strategy._cash_sweep_config
             if cs_cfg.enabled and cs_cfg.instrument_symbol not in all_symbols:
                 all_symbols.append(cs_cfg.instrument_symbol)
+        # Auto-add safe-haven / all-weather ETF universe (e.g. GLD/XLE/UUP)
+        if hasattr(strategy, "_safe_haven"):
+            sh_cfg = strategy._safe_haven
+            if getattr(sh_cfg, "enabled", False):
+                for sh_sym in sh_cfg.resolved_universe():
+                    if sh_sym not in all_symbols:
+                        all_symbols.append(sh_sym)
         self._symbols = all_symbols
         self._snapshot_builder = LiveSnapshotBuilder(data_provider, all_symbols)
         self._order_builder = SignalOrderBuilder()
@@ -158,6 +166,8 @@ class LiveStrategyExecutor:
 
         # ── Step 4: Call strategy (after restoring persisted cooldown state) ──
         self._restore_strategy_state(market)
+        if hasattr(self._strategy, "_live_context_mode"):
+            self._strategy._live_context_mode = True
         try:
             signals = self._strategy.generate_signals(
                 market, port_state, self._dp
@@ -253,6 +263,15 @@ class LiveStrategyExecutor:
         )
         self.last_plan = plan
 
+        strategy_context = self._build_strategy_context(
+            market=market,
+            port_state=port_state,
+            signals_generated=signals_count,
+            final_signals=signals,
+            orders_planned=len(orders),
+            trace=trace,
+        )
+
         result = self._make_result(
             signals_generated=signals_count,
             signals_after_risk=filtered_count,
@@ -260,6 +279,7 @@ class LiveStrategyExecutor:
             market_snapshot=market,
             portfolio_state=port_state,
             trace=trace,
+            strategy_context=strategy_context,
         )
 
         trace.record(
@@ -333,27 +353,31 @@ class LiveStrategyExecutor:
         return result
 
     def _restore_strategy_state(self, market: MarketSnapshot) -> None:
-        """Restore persisted rebalance cooldown date from OrderStore across stateless CLI runs."""
-        if not hasattr(self._strategy, "_last_rebalance_date"):
-            return
-        if getattr(self._strategy, "_last_rebalance_date", None) is not None:
-            return
+        """Restore persisted rebalance cooldown dates from OrderStore across stateless CLI runs."""
         order_store = getattr(self._pipeline, "order_store", None)
         if order_store is None:
             return
         try:
-            recent_records = order_store.get_recent(days=14)
+            recent_records = order_store.get_recent(days=60)
         except Exception:
             return
 
         from src.strategy.cash_sweep import CASH_EQUIVALENT_SYMBOLS
+
+        sh_cfg = getattr(self._strategy, "_safe_haven", None)
+        sh_symbols = (
+            set(sh_cfg.resolved_universe())
+            if (sh_cfg is not None and getattr(sh_cfg, "enabled", False))
+            else set()
+        )
 
         active_statuses = {
             OrderStatus.SUBMITTED,
             OrderStatus.PARTIAL_FILLED,
             OrderStatus.FILLED,
         }
-        latest_date = None
+        latest_core_date = None
+        latest_sh_date = None
         for rec in recent_records:
             ord_req = getattr(rec, "order", None)
             if ord_req is None or ord_req.status not in active_statuses:
@@ -361,12 +385,29 @@ class LiveStrategyExecutor:
             if ord_req.underlying in CASH_EQUIVALENT_SYMBOLS or ord_req.symbol in CASH_EQUIVALENT_SYMBOLS:
                 continue
             ord_date = ord_req.created_at.date() if ord_req.created_at else None
-            if ord_date is not None and ord_date < market.date:
-                if latest_date is None or ord_date > latest_date:
-                    latest_date = ord_date
+            if ord_date is None or ord_date >= market.date:
+                continue
+            sym_u = (ord_req.underlying or ord_req.symbol or "").upper()
+            if sym_u in sh_symbols:
+                if latest_sh_date is None or ord_date > latest_sh_date:
+                    latest_sh_date = ord_date
+            else:
+                if latest_core_date is None or ord_date > latest_core_date:
+                    latest_core_date = ord_date
 
-        if latest_date is not None:
-            self._strategy._last_rebalance_date = latest_date
+        if (
+            hasattr(self._strategy, "_last_rebalance_date")
+            and getattr(self._strategy, "_last_rebalance_date", None) is None
+            and latest_core_date is not None
+        ):
+            self._strategy._last_rebalance_date = latest_core_date
+
+        if (
+            hasattr(self._strategy, "_sh_last_rebalance_date")
+            and getattr(self._strategy, "_sh_last_rebalance_date", None) is None
+            and latest_sh_date is not None
+        ):
+            self._strategy._sh_last_rebalance_date = latest_sh_date
 
     @staticmethod
     def _compute_entry_cash_needed(
@@ -503,6 +544,194 @@ class LiveStrategyExecutor:
         )
         return exit_signals + new_sweep_exits + other_signals
 
+    def _build_strategy_context(
+        self,
+        market: MarketSnapshot,
+        port_state: PortfolioState,
+        signals_generated: int,
+        final_signals: list[Signal],
+        orders_planned: int,
+        trace: ExecutionLog,
+    ) -> dict[str, Any]:
+        """Collect complete strategy decision conditions and human-readable rationale.
+
+        Captures all strategy layers (L0 momentum, Tier 1~3 SmartRisk, Tier 4 macro/bond
+        pricing, P0/P1 execution guard, and risk guards) so logs, daily snapshots, and
+        Feishu push cards clearly explain why an order was or was not executed.
+        """
+        raw_detail: dict[str, Any] = {}
+        try:
+            if hasattr(self._strategy, "on_day_end"):
+                detail = self._strategy.on_day_end(market, port_state, self._dp)
+                if isinstance(detail, dict):
+                    raw_detail = dict(detail)
+        except Exception:
+            pass
+        if not raw_detail and hasattr(self._strategy, "_last_signal_detail"):
+            detail = getattr(self._strategy, "_last_signal_detail", None)
+            if isinstance(detail, dict):
+                raw_detail = dict(detail)
+
+        ctx: dict[str, Any] = {
+            k: v for k, v in raw_detail.items() if not str(k).startswith("_")
+        }
+
+        # Extract risk-guard filtered reasons from trace if any
+        risk_filtered_reasons: list[str] = []
+        for entry in trace.entries:
+            if entry.step.startswith("risk_guards:") and entry.detail.get("filtered", 0) > 0:
+                pos_list = entry.detail.get("positions")
+                if isinstance(pos_list, list):
+                    risk_filtered_reasons.extend(str(x) for x in pos_list)
+                else:
+                    risk_filtered_reasons.append(
+                        f"{entry.step}: 过滤 {entry.detail.get('filtered')} 个信号"
+                    )
+        if risk_filtered_reasons:
+            ctx["risk_filtered_reasons"] = risk_filtered_reasons
+
+        # Record surviving signal reasons
+        if final_signals:
+            ctx["signal_reasons"] = [
+                f"{s.type.value.upper()} {s.instrument.symbol} qty={s.target_quantity}: {s.reason}"
+                for s in final_signals
+            ]
+
+        # Build concise human-readable decision_summary explaining order / no-order rationale
+        ctx["decision_summary"] = self._summarize_decision(
+            ctx=ctx,
+            signals_generated=signals_generated,
+            final_signals=final_signals,
+            orders_planned=orders_planned,
+            risk_filtered_reasons=risk_filtered_reasons,
+        )
+        return ctx
+
+    @staticmethod
+    def _format_safe_haven_summary(ctx: dict[str, Any]) -> str:
+        """Build a concise Chinese clause describing the all-weather safe-haven sleeve status."""
+        sh = ctx.get("safe_haven_sweep")
+        if not isinstance(sh, dict) or not sh:
+            return ""
+        bp = sh.get("budget_pct")
+        bear_tag = "·熊市扩容" if sh.get("bear_expanded") else ""
+        bp_str = f"({float(bp):.0%}{bear_tag})" if bp is not None else ""
+
+        if sh.get("funded_core_leaps"):
+            return f"稳健层{bp_str}: 减仓为 QQQ LEAPS 腾出资金"
+
+        held = sh.get("held") or {}
+        if sh.get("rebalance_due") is False:
+            bd = sh.get("busdays_since_rebalance")
+            freq = sh.get("rebalance_frequency")
+            if bd is not None and freq:
+                cd_str = f"月度冷却 {bd}/{freq} 交易日"
+            elif freq:
+                cd_str = f"非调仓日(每 {freq} 日)"
+            else:
+                cd_str = "非调仓日"
+            if held:
+                h_str = "/".join(f"{k}×{v}" for k, v in held.items())
+                return f"稳健层{bp_str}: 持有 {h_str}（{cd_str}）"
+            return f"稳健层{bp_str}: 暂无持仓/退回 SHV（{cd_str}）"
+
+        if sh.get("rebalance_due") is True:
+            weights = sh.get("weights") or {}
+            orders = int(sh.get("orders", 0) or 0)
+            if weights:
+                w_str = "/".join(f"{k}:{float(v):.0%}" for k, v in weights.items())
+                if orders == 0 and held:
+                    return f"稳健层{bp_str}: 目标 {w_str}（已持有且未超死区，维持不变）"
+                return f"稳健层{bp_str}: 目标 {w_str}"
+            n_univ = len(sh.get("universe") or [])
+            univ_str = f"{n_univ} 资产均未达标" if n_univ else "无达标资产"
+            return f"稳健层{bp_str}: {univ_str}，退回 SHV"
+
+        return ""
+
+    @staticmethod
+    def _summarize_decision(
+        ctx: dict[str, Any],
+        signals_generated: int,
+        final_signals: list[Signal],
+        orders_planned: int,
+        risk_filtered_reasons: list[str],
+    ) -> str:
+        """Produce a 1-sentence Chinese summary explaining why orders ran or were skipped."""
+        base = LiveStrategyExecutor._summarize_core_decision(
+            ctx=ctx,
+            signals_generated=signals_generated,
+            final_signals=final_signals,
+            orders_planned=orders_planned,
+            risk_filtered_reasons=risk_filtered_reasons,
+        )
+        sh_clause = LiveStrategyExecutor._format_safe_haven_summary(ctx)
+        if sh_clause and "SafeHaven" not in base and "稳健层" not in base:
+            return f"{base}；{sh_clause}"
+        return base
+
+    @staticmethod
+    def _summarize_core_decision(
+        ctx: dict[str, Any],
+        signals_generated: int,
+        final_signals: list[Signal],
+        orders_planned: int,
+        risk_filtered_reasons: list[str],
+    ) -> str:
+        """Core engine decision summary (QQQ LEAPS / general strategy)."""
+        if orders_planned > 0 and final_signals:
+            reasons = [s.reason for s in final_signals if s.reason]
+            eg = ctx.get("execution_guard") or {}
+            prefix = ""
+            if eg.get("mode") == "fast_derisk" and eg.get("cooldown_bypassed"):
+                prefix = "P0 快速减仓(免冷却)触发；"
+            elif eg.get("mode") == "slow_add":
+                prefix = "满足加仓阈值与冷却期；"
+            return prefix + "；".join(reasons[:3])
+
+        if signals_generated > 0 and not final_signals:
+            if risk_filtered_reasons:
+                return f"生成 {signals_generated} 个信号，但被风控拦截: " + "；".join(risk_filtered_reasons[:2])
+            return f"生成 {signals_generated} 个信号，但被风控/防重复卖出拦截"
+
+        if ctx.get("data_available") is False:
+            return "行情数据不可用，安全保护保持现有持仓（不下单）"
+
+        target_pct = ctx.get("target_pct")
+        score = ctx.get("momentum_score")
+        eg = ctx.get("execution_guard") or {}
+        mode = eg.get("mode")
+
+        if target_pct is not None and float(target_pct) <= 0.0:
+            if mode == "flat" or ctx.get("current_pct") in (None, 0, 0.0):
+                score_str = f"动量分 {score}/7，" if score is not None else ""
+                return f"{score_str}目标仓位 0.00x，空仓观望（不开仓）"
+            return "目标仓位 0.00x，无剩余持仓可平"
+
+        if mode in ("fast_derisk", "slow_add"):
+            cur = float(eg.get("current_pct", 0.0))
+            tgt = float(eg.get("target_pct", 0.0))
+            delta = float(eg.get("delta_pct", 0.0))
+            thresh = float(eg.get("effective_threshold", 0.0))
+            if eg.get("threshold_triggered") is False:
+                return (
+                    f"当前仓位 {cur:.2f}x → 目标 {tgt:.2f}x（偏离 {delta:+.2f}x），"
+                    f"未超过调仓阈值 ±{thresh:.2f}x，维持持仓"
+                )
+            if eg.get("cooldown_passed") is False:
+                cd = eg.get("effective_cooldown_days")
+                bd = eg.get("busdays_since_rebalance")
+                bd_str = f"已过 {bd}/{cd} 交易日" if bd is not None else f"间隔要求 {cd} 交易日"
+                return (
+                    f"当前仓位 {cur:.2f}x → 目标 {tgt:.2f}x（偏离 {delta:+.2f}x），"
+                    f"加仓冷却期未满（{bd_str}），暂缓加仓"
+                )
+
+        if target_pct is not None and ctx.get("entry_allowed") is False:
+            return f"目标仓位 {float(target_pct):.2f}x，但未满足入场条件（entry_allowed=False）"
+
+        return "无触发交易条件，保持当前仓位"
+
     def _make_result(
         self,
         signals_generated: int,
@@ -512,6 +741,7 @@ class LiveStrategyExecutor:
         market_snapshot: MarketSnapshot | None = None,
         portfolio_state: PortfolioState | None = None,
         trace: ExecutionLog | None = None,
+        strategy_context: dict[str, Any] | None = None,
     ) -> LiveExecutionResult:
         return LiveExecutionResult(
             timestamp=datetime.now(),
@@ -522,4 +752,5 @@ class LiveStrategyExecutor:
             market_snapshot=market_snapshot,
             portfolio_state=portfolio_state,
             trace=trace or ExecutionLog(),
+            strategy_context=strategy_context or {},
         )

@@ -104,7 +104,11 @@ def cmd_propose(args: argparse.Namespace) -> None:
             ctx["reference_summary"] = ref["diagnostic"].get("human_summary", "")
             ctx["worst_macro_regimes"] = ref["diagnostic"].get("worst_macro_regimes", [])
 
-    prompt = generator.build_proposal_prompt(ctx, max_candidates=args.count)
+    prompt = generator.build_proposal_prompt(
+        ctx,
+        max_candidates=args.count,
+        focus_directive=getattr(args, "focus", "") or "",
+    )
     raw = generator._adapter.propose_candidates(prompt, ctx, max_candidates=args.count)
     specs = generator.parse_candidates(raw, round_num=next_round)
     if not specs:
@@ -301,7 +305,8 @@ def build_parser() -> argparse.ArgumentParser:
     sub.add_parser("init-baseline", help="跑基准策略 leaps_smartrisk 体检并初始化错题本").set_defaults(func=cmd_init_baseline)
 
     p_prop = sub.add_parser("propose", help="让大脑生成新一轮待人工拍板的候选提案")
-    p_prop.add_argument("--count", type=int, default=4, help="本轮提案数量")
+    p_prop.add_argument("--count", type=int, default=5, help="本轮提案数量上限（默认 5）")
+    p_prop.add_argument("--focus", default="", help="本轮定向研究主线说明（传递给 LLM 大脑）")
     p_prop.set_defaults(func=cmd_propose)
 
     p_run = sub.add_parser("run-selected", help="运行人工勾选的候选提案")
@@ -311,7 +316,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_evo = sub.add_parser("evolve", help="全自动运行指定轮次研发进化")
     p_evo.add_argument("--rounds", type=int, default=1)
-    p_evo.add_argument("--count", type=int, default=3)
+    p_evo.add_argument("--count", type=int, default=5)
     p_evo.set_defaults(func=cmd_evolve)
 
     p_lb = sub.add_parser("lockbox-verify", help="对通过前三关的候选开启唯一一次保险柜盲测")
